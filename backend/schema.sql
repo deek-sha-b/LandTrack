@@ -70,3 +70,35 @@ CREATE INDEX IF NOT EXISTS idx_puttur_roads_name ON puttur_roads (name);
 CREATE INDEX IF NOT EXISTS idx_puttur_roads_highway ON puttur_roads (highway);
 CREATE INDEX IF NOT EXISTS idx_puttur_roads_osm_id ON puttur_roads (osm_id);
 
+-- 6. Compensation Records Table (RFCTLARR Preliminary Estimates)
+CREATE TABLE IF NOT EXISTS compensation_records (
+    id SERIAL PRIMARY KEY,
+    parcel_id VARCHAR(100) NOT NULL,
+    survey_number VARCHAR(100),
+    hissa_number VARCHAR(100),
+    village_name VARCHAR(150),
+    total_area DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    affected_area DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    affected_percentage DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    market_rate DOUBLE PRECISION NOT NULL DEFAULT 1200.0,
+    land_value DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    multiplication_factor DOUBLE PRECISION NOT NULL DEFAULT 1.5,
+    asset_value DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    base_compensation DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    solatium DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    additional_amount DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    estimated_compensation DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    road_name VARCHAR(255),
+    road_ref VARCHAR(50),
+    corridor_width DOUBLE PRECISION DEFAULT 30.0,
+    officer_name VARCHAR(100) DEFAULT 'Land Acquisition Officer',
+    officer_notes TEXT,
+    status VARCHAR(50) DEFAULT 'Preliminary Estimate',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_compensation_parcel_id ON compensation_records(parcel_id);
+CREATE INDEX IF NOT EXISTS idx_compensation_survey_no ON compensation_records(survey_number);
+CREATE INDEX IF NOT EXISTS idx_compensation_road_name ON compensation_records(road_name);
+
+

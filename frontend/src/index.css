@@ -537,6 +537,33 @@ body {
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.14);
 }
 
+/* Hero Background Slider & Left-Slide Track */
+.highway-hero-slider {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.highway-hero-track {
+  display: flex;
+  height: 100%;
+  width: 400%;
+  will-change: transform;
+}
+
+.highway-hero-slide {
+  width: 25%;
+  flex: 0 0 25%;
+  height: 100%;
+  background-size: cover;
+  background-position: center;
+  position: relative;
+}
+
 /* Hero Background Image with subtle Ken-Burns zoom */
 .highway-hero-bg {
   position: absolute;
@@ -568,6 +595,8 @@ body {
       rgba(14, 37, 64, 0.42) 0%,
       rgba(0, 0, 0, 0.32) 50%,
       rgba(20, 25, 30, 0.48) 100%);
+  z-index: 2;
+  pointer-events: none;
 }
 
 /* Hero Content Grid (Panels layout on top of image) */
@@ -2341,6 +2370,23 @@ body {
 .leaflet-pane.leaflet-affectedParcelsPane-pane,
 .leaflet-pane.leaflet-affectedParcels-pane {
   z-index: 450;
+  pointer-events: none;
+}
+
+.leaflet-pane.leaflet-hissaPane-pane,
+.leaflet-pane.leaflet-hissa-pane {
+  z-index: 455;
+  pointer-events: none;
+}
+
+.leaflet-pane.leaflet-affectedParcelsPane-pane svg,
+.leaflet-pane.leaflet-affectedParcels-pane svg,
+.leaflet-pane.leaflet-hissaPane-pane svg,
+.leaflet-pane.leaflet-hissa-pane svg,
+.leaflet-pane.leaflet-parcelHighlightPane-pane svg,
+.leaflet-pane.leaflet-corridorPane-pane svg,
+.leaflet-pane.leaflet-corridor-pane svg {
+  pointer-events: none !important;
 }
 
 .leaflet-pane.leaflet-parcelHighlightPane-pane {
@@ -2360,11 +2406,15 @@ body {
   pointer-events: none;
 }
 
-/* Ensure interactive SVG elements within roads panes remain fully clickable */
+/* Ensure interactive SVG elements within roads and overlay panes remain fully clickable */
 .leaflet-pane.leaflet-roadsPane-pane path.leaflet-interactive,
 .leaflet-pane.leaflet-roads-pane path.leaflet-interactive,
 .leaflet-pane.leaflet-roadHighlightPane-pane path.leaflet-interactive,
-.leaflet-pane.leaflet-roadHighlight-pane path.leaflet-interactive {
+.leaflet-pane.leaflet-roadHighlight-pane path.leaflet-interactive,
+.leaflet-pane.leaflet-affectedParcelsPane-pane path.leaflet-interactive,
+.leaflet-pane.leaflet-affectedParcels-pane path.leaflet-interactive,
+.leaflet-pane.leaflet-hissaPane-pane path.leaflet-interactive,
+.leaflet-pane.leaflet-hissa-pane path.leaflet-interactive {
   pointer-events: auto !important;
   cursor: pointer;
 }

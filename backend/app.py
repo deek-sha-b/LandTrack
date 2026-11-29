@@ -6,13 +6,20 @@ from gis_service import (
     get_cadastral_geojson, get_cadastral_metadata, is_postgis_ready,
     get_roads_geojson, get_roads_metadata, is_roads_postgis_ready,
     get_road_by_id, generate_corridor_buffer_service,
-    intersect_corridor_with_parcels, lookup_village_name, get_village_lookup
+    intersect_corridor_with_parcels, lookup_village_name, get_village_lookup,
+    get_cadastral_hissas_geojson, intersect_corridor_with_hissas,
+    get_hissa_owner_details
 )
 from load_cadastral import load_data_to_postgis
 from load_roads import load_roads_to_postgis
 from ml_service import (
     load_priority_model, is_model_ready, get_model_info,
     predict_priority_batch, predict_priority_single
+)
+from compensation_service import (
+    calculate_batch_compensation, calculate_single_parcel_compensation,
+    get_stored_compensation_records, save_compensation_records_to_db,
+    PUTTUR_VILLAGE_DEFAULT_RATES, DEFAULT_MARKET_RATE, DEFAULT_MULTIPLICATION_FACTOR
 )
 import os
 import logging
@@ -145,6 +152,69 @@ def cadastral_parcels():
     except Exception as e:
         logger.error(f"Error fetching cadastral parcels: {e}")
         return jsonify({"error": str(e)}), 500
+
+@app.route('/api/cadastral/hissas', methods=['GET'])
+def cadastral_hissas():
+    """
+    Returns Hissa cadastral subdivisions as a GeoJSON FeatureCollection.
+    Supports optional bounding box filtering (?bbox=minx,miny,maxx,maxy) in WGS84,
+    as well as filtering by ?survey_no=91 or ?parent_fid=7820 and ?limit=2000.
+    """
+    try:
+        bbox_str = request.args.get('bbox')
+        survey_no = request.args.get('survey_no')
+        parent_fid_param = request.args.get('parent_fid')
+        parent_fid = int(parent_fid_param) if parent_fid_param is not None and str(parent_fid_param).isdigit() else None
+        limit = int(request.args.get('limit', 2000))
+
+        minx, miny, maxx, maxy = None, None, None, None
+        if bbox_str:
+            coords = [float(c.strip()) for c in bbox_str.split(',') if c.strip()]
+            if len(coords) == 4:
+                minx, miny, maxx, maxy = coords
+
+        geojson = get_cadastral_hissas_geojson(
+            minx=minx,
+            miny=miny,
+            maxx=maxx,
+            maxy=maxy,
+            survey_no=survey_no,
+            parent_fid=parent_fid,
+            limit=limit
+        )
+        return jsonify(geojson), 200
+    except Exception as e:
+        logger.error(f"Error fetching hissa subdivisions: {e}")
+        return jsonify({"error": str(e), "type": "FeatureCollection", "features": []}), 500
+
+@app.route('/api/cadastral/hissa/details', methods=['GET'])
+def cadastral_hissa_details():
+    """
+    Returns verified landowner and parcel details for a specific hissa subdivision.
+    Queries PostGIS if available, falling back to GeoPackage / Hissa GeoJSON dataset.
+    Accepts:
+      - id or fid (int): exact unique database ID
+      - hissa_no (string): exact or normalized hissa number (e.g. '281/S3168/4' or '281/4')
+      - survey_no (string or int): survey number (e.g. '281')
+      - village (string): village name
+    """
+    try:
+        fid_param = request.args.get('fid') or request.args.get('id')
+        fid = int(fid_param) if fid_param is not None and str(fid_param).isdigit() else None
+        hissa_no = request.args.get('hissa_no')
+        survey_no = request.args.get('survey_no')
+        village = request.args.get('village')
+
+        details = get_hissa_owner_details(hissa_no=hissa_no, survey_no=survey_no, fid=fid, village=village)
+        if details:
+            resp = {"success": True, "data": details}
+            resp.update(details)
+            return jsonify(resp), 200
+        else:
+            return jsonify({"success": False, "message": "Hissa subdivision details not found"}), 404
+    except Exception as e:
+        logger.error(f"Error retrieving hissa owner details: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route('/api/cadastral/parcels/<int:fid>', methods=['GET'])
 def cadastral_parcel_detail(fid):
@@ -403,6 +473,27 @@ def intersect_corridor():
         logger.error(f"Error intersecting corridor with parcels: {e}")
         return jsonify({"error": str(e), "parcels": [], "summary": {"total_affected_parcels": 0, "partial_impact_count": 0, "full_impact_count": 0}}), 500
 
+@app.route('/api/corridor/intersect-hissas', methods=['POST'])
+def intersect_corridor_hissas_endpoint():
+    """
+    Performs spatial intersection between the highway acquisition corridor and Hissa subdivisions.
+    Returns calculated affected hissas, areas, percentages, and impact classifications.
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        corridor = data.get("corridor") or data
+        impact_threshold = float(data.get("impact_threshold", 90.0))
+        road_details = data.get("road_details") or {
+            "road_name": data.get("road_name"),
+            "road_ref": data.get("road_ref"),
+            "width": data.get("width") or data.get("width_meters")
+        }
+        result = intersect_corridor_with_hissas(corridor, impact_threshold=impact_threshold, road_details=road_details)
+        return jsonify(result), 200
+    except Exception as e:
+        logger.error(f"Error intersecting corridor with hissas: {e}")
+        return jsonify({"error": str(e), "hissas": [], "summary": {"total_affected_hissas": 0, "partial_impact_count": 0, "full_impact_count": 0}}), 500
+
 @app.route('/api/ml/predict-priority', methods=['POST'])
 def predict_priority_endpoint():
     """
@@ -434,6 +525,87 @@ def predict_priority_endpoint():
     except Exception as e:
         logger.error(f"Error predicting priority in endpoint: {e}")
         return jsonify({"error": str(e)}), 500
+
+@app.route('/api/compensation/calculate', methods=['POST'])
+def calculate_compensation_endpoint():
+    """
+    Calculates estimated compensation for affected parcels according to RFCTLARR guidelines.
+    Accepts:
+      - parcels: list of affected parcel objects
+      - default_rate: optional default market rate per m² (₹)
+      - default_mult: optional multiplication factor (default 1.5)
+      - road_details: optional road context
+      - save_to_db: whether to persist results in the database (default True)
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        parcels = data.get("parcels", [])
+        default_rate = data.get("default_rate")
+        default_mult = float(data.get("default_mult", 1.5))
+        road_details = data.get("road_details")
+        save_to_db = bool(data.get("save_to_db", True))
+        
+        result = calculate_batch_compensation(
+            parcels,
+            default_rate=default_rate,
+            default_mult=default_mult,
+            road_details=road_details,
+            save_to_db=save_to_db
+        )
+        return jsonify(result), 200
+    except Exception as e:
+        logger.error(f"Error calculating compensation: {e}")
+        return jsonify({"error": str(e), "summary": {}, "parcels": []}), 500
+
+
+@app.route('/api/compensation/records', methods=['GET'])
+def get_compensation_records_endpoint():
+    """
+    Retrieves stored compensation records from the database.
+    Optional query parameter: ?road_name=SH100&limit=500
+    """
+    try:
+        road_name = request.args.get('road_name')
+        limit = int(request.args.get('limit', 500))
+        records = get_stored_compensation_records(road_name=road_name, limit=limit)
+        return jsonify({"count": len(records), "records": records}), 200
+    except Exception as e:
+        logger.error(f"Error fetching compensation records: {e}")
+        return jsonify({"error": str(e), "records": [], "count": 0}), 500
+
+
+@app.route('/api/compensation/save', methods=['POST'])
+def save_compensation_endpoint():
+    """
+    Persists or updates a batch of compensation records in the database.
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        parcels = data.get("parcels", [])
+        road_details = data.get("road_details", {})
+        road_name = road_details.get("road_name")
+        road_ref = road_details.get("road_ref")
+        width = float(road_details.get("width") or 30.0)
+        
+        success = save_compensation_records_to_db(parcels, road_name=road_name, road_ref=road_ref, width=width)
+        return jsonify({"success": success, "count": len(parcels)}), 200
+    except Exception as e:
+        logger.error(f"Error saving compensation records: {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/compensation/default-rates', methods=['GET'])
+def get_default_rates_endpoint():
+    """
+    Returns baseline guidance market values for Puttur Taluk villages.
+    """
+    return jsonify({
+        "default_rate": DEFAULT_MARKET_RATE,
+        "default_multiplication_factor": DEFAULT_MULTIPLICATION_FACTOR,
+        "village_rates": PUTTUR_VILLAGE_DEFAULT_RATES,
+        "currency": "INR",
+        "currency_symbol": "₹"
+    }), 200
 
 if __name__ == '__main__':
     port = Config.PORT

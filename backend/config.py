@@ -60,6 +60,7 @@ class Config:
                 if gpkgs:
                     CADASTRAL_FILE = os.path.join(CADASTRAL_DIR, gpkgs[0])
     VILLAGE_LOOKUP_FILE = os.path.join(CADASTRAL_DIR, 'Puttur_Village_Code_Name_Lookup_Complete.csv')
+    HISSA_CADASTRAL_FILE = os.path.join(CADASTRAL_DIR, 'puttur_complete_cadastral.geojson')
     ML_DIR = os.path.join(BASE_DIR, 'ml')
     ML_MODEL_PATH = os.path.join(ML_DIR, 'landtrack_priority_model.pkl')
 

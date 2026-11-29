@@ -2,32 +2,78 @@ import React, { useState, useEffect } from 'react';
 
 const API_BASE = 'http://localhost:5000/api';
 
-export default function Dashboard({ onNavigateToMap }) {
-  const heroImages = [
-    {
-      id: 'highway',
-      url: '/images/highway_hero.jpg',
-      label: 'Highway Corridor',
-      subtitle: 'Road Infrastructure Alignment'
-    },
-    {
-      id: 'cadastral',
-      url: '/images/gis_cadastral.jpg',
-      label: 'Land Parcels',
-      subtitle: 'Puttur Taluk Survey Layers'
-    },
-    {
-      id: 'infrastructure',
-      url: '/images/land_infrastructure.jpg',
-      label: 'Land Infrastructure',
-      subtitle: 'Right-of-Way Development'
-    }
-  ];
+const heroImages = [
+  {
+    id: 'highway',
+    url: '/images/highway_hero.jpg',
+    label: 'Highway Corridor',
+    subtitle: 'Road Infrastructure Alignment'
+  },
+  {
+    id: 'highway-aerial',
+    url: '/images/highway_aerial.jpg',
+    label: 'Highway & Cadastre',
+    subtitle: 'Corridor Land Alignment'
+  },
+  {
+    id: 'highway-landscape',
+    url: '/images/highway_landscape.jpg',
+    label: 'Highway Landscape',
+    subtitle: 'Right-of-Way Alignment'
+  }
+];
 
-  const [activeHeroIndex, setActiveHeroIndex] = useState(0);
+const slides = [
+  ...heroImages,
+  { ...heroImages[0], id: `${heroImages[0].id}-clone` }
+];
+
+export default function Dashboard({ onNavigateToMap }) {
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [isTransitioning, setIsTransitioning] = useState(true);
   const [metadata, setMetadata] = useState(null);
   const [roadsMeta, setRoadsMeta] = useState(null);
   const [affectedStats, setAffectedStats] = useState(null);
+
+  // Active thumbnail reflects the current image modulo original 3 images
+  const activeHeroIndex = currentIndex % heroImages.length;
+
+  // Auto-advance hero background left-sliding carousel every 5 seconds
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIsTransitioning(true);
+      setCurrentIndex((prev) => {
+        if (prev >= heroImages.length) {
+          return 1;
+        }
+        return prev + 1;
+      });
+    }, 5000);
+
+    return () => clearInterval(timer);
+  }, [currentIndex]);
+
+  const handleTransitionEnd = () => {
+    // When the cloned slide (index 3) finishes sliding in, silently snap back to index 0
+    if (currentIndex >= heroImages.length) {
+      setIsTransitioning(false);
+      setCurrentIndex(0);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setIsTransitioning(true);
+        });
+      });
+    }
+  };
+
+  const handleSelectThumbnail = (idx) => {
+    setIsTransitioning(true);
+    if (currentIndex === heroImages.length - 1 && idx === 0) {
+      setCurrentIndex(heroImages.length);
+    } else {
+      setCurrentIndex(idx);
+    }
+  };
 
   useEffect(() => {
     fetch(`${API_BASE}/cadastral/metadata`)
@@ -56,6 +102,18 @@ export default function Dashboard({ onNavigateToMap }) {
           const partial = parsed.summary?.partial_impact_count ?? parcels.filter(p => p.impact_type === 'Partial Impact').length;
           const full = parsed.summary?.full_impact_count ?? parcels.filter(p => p.impact_type === 'Full Impact').length;
           const totalArea = parcels.reduce((acc, p) => acc + (Number(p.affected_area) || 0), 0);
+          let totalComp = 0;
+          parcels.forEach(p => {
+            const aff = Number(p.affected_area) || 0;
+            const r = p.market_rate != null ? Number(p.market_rate) : 1200;
+            const mult = p.multiplication_factor != null ? Number(p.multiplication_factor) : 1.5;
+            const assetVal = p.asset_value != null ? Number(p.asset_value) : 0;
+            const addl = p.additional_amount != null ? Number(p.additional_amount) : 0;
+            const lv = aff * r;
+            const bc = (lv * mult) + assetVal;
+            const sol = bc;
+            totalComp += (bc + sol + addl);
+          });
           setAffectedStats({
             total: parcels.length,
             low,
@@ -63,7 +121,8 @@ export default function Dashboard({ onNavigateToMap }) {
             high,
             partial,
             full,
-            totalArea: Math.round(totalArea)
+            totalArea: Math.round(totalArea),
+            totalComp: Math.round(totalComp)
           });
         }
       }
@@ -86,13 +145,30 @@ export default function Dashboard({ onNavigateToMap }) {
           HIGHWAY HERO
           ================================================== */}
       <section className="highway-hero-container">
-        <div
-          className="highway-hero-bg"
-          style={{ backgroundImage: `url("${heroImages[activeHeroIndex].url}")` }}
-          key={heroImages[activeHeroIndex].id}
-        >
-          <div className="highway-hero-overlay" />
+        {/* Background carousel left-sliding track */}
+        <div className="highway-hero-slider" aria-hidden="true">
+          <div
+            className="highway-hero-track"
+            onTransitionEnd={handleTransitionEnd}
+            style={{
+              transform: `translate3d(-${currentIndex * 25}%, 0, 0)`,
+              transition: isTransitioning
+                ? 'transform 1000ms cubic-bezier(0.4, 0, 0.2, 1)'
+                : 'none'
+            }}
+          >
+            {slides.map((hero, idx) => (
+              <div
+                key={`${hero.id}-${idx}`}
+                className="highway-hero-slide"
+                style={{
+                  backgroundImage: `url("${hero.url}")`
+                }}
+              />
+            ))}
+          </div>
         </div>
+        <div className="highway-hero-overlay" />
 
         <div className="highway-hero-content-grid">
           {/* GLASS HERO PANEL */}
@@ -217,7 +293,7 @@ export default function Dashboard({ onNavigateToMap }) {
                 key={thumb.id}
                 type="button"
                 className={`glass-thumbnail-btn ${activeHeroIndex === idx ? 'active' : ''}`}
-                onClick={() => setActiveHeroIndex(idx)}
+                onClick={() => handleSelectThumbnail(idx)}
                 title={`Switch to ${thumb.label}`}
               >
                 <img src={thumb.url} alt={thumb.label} className="thumb-preview-img" />
@@ -336,6 +412,14 @@ export default function Dashboard({ onNavigateToMap }) {
             <div className="kpi-label">Total Affected Area</div>
             <div className="kpi-number">{affectedStats ? `${affectedStats.totalArea.toLocaleString('en-IN')} m²` : '-- m²'}</div>
             <div className="kpi-desc">Calculated Corridor Acquisition Area</div>
+          </div>
+
+          <div className="glass-kpi-item" style={{ borderLeft: '3px solid #16a34a' }}>
+            <div className="kpi-label">Est. Compensation (RFCTLARR)</div>
+            <div className="kpi-number" style={{ color: '#15803d' }}>
+              {affectedStats && affectedStats.totalComp ? `₹ ${affectedStats.totalComp.toLocaleString('en-IN')}` : '₹ --'}
+            </div>
+            <div className="kpi-desc">Preliminary Land &amp; Solatium Valuation</div>
           </div>
         </div>
 

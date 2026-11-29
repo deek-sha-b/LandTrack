@@ -6,6 +6,7 @@ export default function Header({ activeTab, setActiveTab }) {
     { id: 'dashboard', label: 'Dashboard' },
     { id: 'gis-map', label: 'View Map' },
     { id: 'affected-parcels', label: 'Affected Parcels' },
+    { id: 'compensation', label: 'Compensation' },
     { id: 'reports', label: 'Reports' },
     { id: 'about', label: 'About LandTrack' },
   ];

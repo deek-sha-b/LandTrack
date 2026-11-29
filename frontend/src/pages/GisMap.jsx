@@ -25,6 +25,7 @@ export default function GisMap() {
   const parcelHighlightRendererRef = useRef(null);
   const corridorRendererRef = useRef(null);
   const affectedParcelsRendererRef = useRef(null);
+  const hissaRendererRef = useRef(null);
   const roadsRendererRef = useRef(null);
   const roadsCasingRendererRef = useRef(null);
   const roadHighlightRendererRef = useRef(null);
@@ -62,6 +63,16 @@ export default function GisMap() {
   // Phase: Affected Parcels State
   const [affectedParcels, setAffectedParcels] = useState([]);
   const [affectedSummary, setAffectedSummary] = useState(null);
+  const [affectedHissas, setAffectedHissas] = useState([]);
+  const [affectedHissaSummary, setAffectedHissaSummary] = useState(null);
+  const [analysisLevel, setAnalysisLevel] = useState('parcels'); // 'parcels' | 'hissas'
+  const [hissaLayerVisible, setHissaLayerVisible] = useState(true);
+  const hissaLayerGroupRef = useRef(null);
+  const hissaLayerVisibleRef = useRef(true);
+  const affectedHissasRef = useRef([]);
+  const updateHissaSubdivisionsRef = useRef(null);
+  const hissaAbortControllerRef = useRef(null);
+  const hissaDebounceTimeoutRef = useRef(null);
   const [analyzingParcels, setAnalyzingParcels] = useState(false);
   const [tableFilter, setTableFilter] = useState('All'); // 'All' | 'Partial Impact' | 'Full Impact'
   const [tableSearch, setTableSearch] = useState('');
@@ -222,12 +233,41 @@ export default function GisMap() {
     return props.highway ? `Puttur Road (${props.highway.toUpperCase()})` : 'Not Available';
   };
 
+  // Helper providing baseline guidance market rates for Puttur Taluk villages
+  const getVillageMarketRate = useCallback((villageName) => {
+    if (!villageName) return 1200;
+    const vLower = String(villageName).trim().toLowerCase();
+    const rates = {
+      'puttur': 2500,
+      'puttur (rural)': 1800,
+      'kabaka': 1800,
+      'nekkilady': 1600,
+      'uppinangady': 1700,
+      'narimogaru': 1500,
+      'bannur': 1500,
+      'kemminje': 1600,
+      'aryapu': 1400,
+      'mudoor': 1200,
+      'mundoor': 1200,
+      'bajathuru': 1100,
+      'perabe': 1100,
+      'badagannur': 1100,
+      'keyyur': 1100,
+      'panaje': 1000
+    };
+    for (const [k, rate] of Object.entries(rates)) {
+      if (vLower.includes(k)) return rate;
+    }
+    return 1200;
+  }, []);
+
   // Popup creator helper conforming strictly to requirement:
   // "If Survey Number or Village is not available in the dataset, display: Not Available"
   // Displays full attribute details for both affected and unaffected parcels.
   const createPopupContent = useCallback((props) => {
     if (!props) return '';
-    const rawSurvey = props.survey_number != null ? String(props.survey_number).trim() : '';
+    const isHissa = !!props.hissa_no;
+    const rawSurvey = props.survey_number != null ? String(props.survey_number).trim() : (props.survey_no != null ? String(props.survey_no).trim() : '');
     const surveyNo = (rawSurvey && rawSurvey !== '0' && rawSurvey !== 'None')
       ? rawSurvey
       : (props.Label && String(props.Label).trim() !== '0' && String(props.Label).trim() !== '' ? String(props.Label).trim() : 'Not Available');
@@ -255,19 +295,159 @@ export default function GisMap() {
     const affectedAreaNum = typeof props.affected_area === 'number' ? props.affected_area : null;
     const affectedAreaSqm = affectedAreaNum !== null ? affectedAreaNum.toLocaleString('en-IN') : '—';
     const affectedAreaAc = affectedAreaNum !== null ? (affectedAreaNum / 4046.86).toFixed(3) : '—';
+    const remainingAreaNum = typeof props.remaining_area === 'number'
+      ? props.remaining_area
+      : (typeof props.remaining_land_area === 'number'
+        ? props.remaining_land_area
+        : (totalAreaNum !== null && affectedAreaNum !== null ? Math.max(0, totalAreaNum - affectedAreaNum) : null));
+    const remainingAreaSqm = remainingAreaNum !== null ? remainingAreaNum.toLocaleString('en-IN') : '—';
+    const remainingAreaAc = remainingAreaNum !== null ? (remainingAreaNum / 4046.86).toFixed(3) : '—';
     const roadRefOrName = props.road_name || props.road_ref ? `${props.road_ref ? props.road_ref + ' ' : ''}${props.road_name || ''}`.trim() : '';
-    const priority = props.priority || (isAffected ? 'Medium' : '');
-    const priorityColor = priority === 'High' ? '#DC2626' : (priority === 'Medium' ? '#F59E0B' : '#2563EB');
-    const priorityBg = priority === 'High' ? '#FEF2F2' : (priority === 'Medium' ? '#FFFBEB' : '#EFF6FF');
-    const priorityBorder = priority === 'High' ? '#FECACA' : (priority === 'Medium' ? '#FDE68A' : '#BFDBFE');
+    const priority = props.priority || (isAffected && !isHissa ? 'Medium' : '');
+    const priorityColor = priority === 'High' || (isHissa && isFull) ? '#DC2626' : (priority === 'Medium' || (isHissa && isAffected) ? '#EA580C' : '#2563EB');
+    const priorityBg = priority === 'High' || (isHissa && isFull) ? '#FEF2F2' : (priority === 'Medium' || (isHissa && isAffected) ? '#FFFBEB' : '#EFF6FF');
+    const priorityBorder = priority === 'High' || (isHissa && isFull) ? '#FECACA' : (priority === 'Medium' || (isHissa && isAffected) ? '#FDE68A' : '#BFDBFE');
+
+    // Calculate preliminary RFCTLARR compensation for affected parcels/hissas
+    let compBoxHtml = '';
+    if (isAffected && affectedAreaNum !== null && affectedAreaNum > 0) {
+      const mRate = props.market_rate != null ? Number(props.market_rate) : getVillageMarketRate(village);
+      const mult = props.multiplication_factor != null ? Number(props.multiplication_factor) : 1.5;
+      const assetVal = props.asset_value != null ? Number(props.asset_value) : 0;
+      const addlAmt = props.additional_amount != null ? Number(props.additional_amount) : 0;
+
+      const landVal = Math.round(affectedAreaNum * mRate);
+      const baseComp = Math.round((landVal * mult) + assetVal);
+      const solatium = Math.round(baseComp * 1.0);
+      const estComp = Math.round(baseComp + solatium + addlAmt);
+
+      compBoxHtml = `
+        <div style="margin-top: 8px; padding: 8px 10px; background: #f0fdf4; border: 1px solid #86efac; border-radius: 6px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #bbf7d0; padding-bottom: 4px; margin-bottom: 5px;">
+            <div style="display: flex; align-items: center; gap: 4px;">
+              <span style="font-size: 11px;">💰</span>
+              <span style="font-weight: 800; font-size: 10px; color: #166534; text-transform: uppercase; letter-spacing: 0.3px;">Est. Compensation (RFCTLARR)</span>
+            </div>
+            <span style="font-weight: 800; font-size: 12.5px; color: #15803d;">₹ ${estComp.toLocaleString('en-IN')}</span>
+          </div>
+          <table style="width: 100%; font-size: 10.5px; border-collapse: collapse;">
+            <tbody>
+              <tr>
+                <td style="color: #166534; padding: 1px 0;">Market Guidance Rate:</td>
+                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${mRate.toLocaleString('en-IN')}/m²</td>
+              </tr>
+              <tr>
+                <td style="color: #166534; padding: 1px 0;">Land Value (${affectedAreaSqm} m²):</td>
+                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${landVal.toLocaleString('en-IN')}</td>
+              </tr>
+              <tr>
+                <td style="color: #166534; padding: 1px 0;">Multiplication Factor:</td>
+                <td style="text-align: right; font-weight: 600; color: #0f172a;">${mult}x</td>
+              </tr>
+              <tr>
+                <td style="color: #166534; padding: 1px 0;">Solatium (100%):</td>
+                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${solatium.toLocaleString('en-IN')}</td>
+              </tr>
+              <tr style="border-top: 1px dashed #86efac;">
+                <td style="color: #15803d; font-weight: 700; padding-top: 2px;">Total Estimate:</td>
+                <td style="text-align: right; font-weight: 800; color: #15803d; padding-top: 2px; font-size: 11.5px;">₹ ${estComp.toLocaleString('en-IN')}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div style="font-size: 9px; color: #166534; text-align: right; margin-top: 4px; font-style: italic;">*Preliminary estimate subject to statutory inquiry</div>
+        </div>
+      `;
+    }
+
+    if (isHissa) {
+      const hissaNo = props.hissa_no;
+      const parentId = props.parent_parcel_id || (props.parent_fid != null ? `PARCEL-${props.parent_fid + 1}` : 'Not Available');
+      const rawOwner = props.owner_name && props.owner_name !== 'None' ? props.owner_name : (props.landowner_name && props.landowner_name !== 'None' ? props.landowner_name : 'Not Available');
+      const ownerName = rawOwner;
+
+      return `
+        <div class="parcel-popup-card">
+          <div class="parcel-popup-header" style="background: ${isAffected ? (isFull ? '#DC2626' : '#EA580C') : '#854d0e'};">
+            <div class="parcel-popup-title">
+              <span>${isAffected ? `⚠️ ${impactType} (Hissa)` : 'Hissa Subdivision'}</span>
+            </div>
+            <span style="font-size: 10px; background: rgba(255,255,255,0.25); padding: 2px 7px; border-radius: 3px; font-weight: 700; color: #fff;">
+              ${isAffected ? `${affectedPct} Impact` : `Hissa: ${hissaNo}`}
+            </span>
+          </div>
+          <div class="parcel-popup-body">
+            <table class="parcel-popup-table">
+              <tbody>
+                ${isAffected ? `
+                <tr style="background: ${isFull ? '#fef2f2' : '#fff7ed'};">
+                  <td style="font-weight: 700; color: ${isFull ? '#991b1b' : '#9a3412'};">Impact Status:</td>
+                  <td style="font-weight: 800; color: ${isFull ? '#b91c1c' : '#c2410c'};">${impactType} (${affectedPct})</td>
+                </tr>
+                <tr style="background: ${isFull ? '#fef2f2' : '#fff7ed'};">
+                  <td style="font-weight: 700; color: ${isFull ? '#991b1b' : '#9a3412'};">Affected Area:</td>
+                  <td style="font-weight: 800; color: ${isFull ? '#b91c1c' : '#c2410c'};">${affectedAreaSqm} m² <span style="font-size: 10.5px; font-weight: normal; color: #64748b;">(${affectedAreaAc} Ac)</span></td>
+                </tr>
+                ` : ''}
+                <tr>
+                  <td>Survey Number:</td>
+                  <td style="color: #0284c7; font-weight: 700;">${surveyNo}</td>
+                </tr>
+                <tr>
+                  <td>Hissa Number:</td>
+                  <td style="color: #ca8a04; font-weight: 800;">${hissaNo}</td>
+                </tr>
+                <tr>
+                  <td>Parent Parcel ID:</td>
+                  <td style="color: #0B2545; font-weight: 600;">${parentId}</td>
+                </tr>
+                <tr>
+                  <td>Owner Name:</td>
+                  <td style="color: #0f172a; font-weight: 700;">${ownerName}</td>
+                </tr>
+                <tr>
+                  <td>Total Hissa Area:</td>
+                  <td>${areaSqm} m² <span style="color: #64748b; font-size: 10.5px;">(${areaAcres} Ac)</span></td>
+                </tr>
+                <tr>
+                  <td>Village:</td>
+                  <td style="color: #0B2545; font-weight: 600;">${village}</td>
+                </tr>
+                
+               
+                ${isAffected ? `
+                <tr style="background: #f8fafc;">
+                  <td style="font-weight: 600; color: #475569;">Remaining Area:</td>
+                  <td style="font-weight: 800; color: #047857;">${remainingAreaSqm} m² <span style="font-size: 10.5px; font-weight: normal; color: #64748b;">(${remainingAreaAc} Ac)</span></td>
+                </tr>
+                ${roadRefOrName ? `
+                <tr>
+                  <td style="font-weight: 600;">Highway Alignment:</td>
+                  <td style="font-weight: 700; color: #b45309;">${roadRefOrName}</td>
+                </tr>
+                ` : ''}
+                ` : ''}
+                
+              </tbody>
+            </table>
+            ${compBoxHtml}
+          </div>
+          <div class="parcel-popup-footer">
+            <span>Puttur Hissa Subdivisions</span>
+            <span style="color: ${isAffected ? (isFull ? '#b91c1c' : '#c2410c') : '#ca8a04'}; font-weight: 700;">
+              ${isAffected ? impactType : 'Subdivision Boundary'}
+            </span>
+          </div>
+        </div>
+      `;
+    }
 
     return `
       <div class="parcel-popup-card">
-        <div class="parcel-popup-header" style="background: ${isAffected ? priorityColor : '#173b63'};">
+        <div class="parcel-popup-header" style="background: ${isAffected ? priorityColor : '#0284c7'};">
           <div class="parcel-popup-title">
-            <span>${isAffected ? `⚠️ ${priority ? `${priority} Priority` : impactType}` : 'Land Parcel'}</span>
+            <span>${isAffected ? `⚠️ ${priority ? `${priority} Priority` : impactType}` : 'Survey Parcel'}</span>
           </div>
-          <span style="font-size: 10px; background: rgba(255,255,255,0.25); padding: 2px 7px; border-radius: 3px; font-weight: 700; color: #b8b5b5ff;">
+          <span style="font-size: 10px; background: rgba(255,255,255,0.25); padding: 2px 7px; border-radius: 3px; font-weight: 700; color: #fff;">
             ${isAffected ? `${affectedPct} Impact` : `Survey No: ${surveyNo}`}
           </span>
         </div>
@@ -333,6 +513,7 @@ export default function GisMap() {
               </tr>
             </tbody>
           </table>
+          ${compBoxHtml}
         </div>
         <div class="parcel-popup-footer">
           <span>Puttur Taluk Land Records</span>
@@ -349,11 +530,11 @@ export default function GisMap() {
     const isAffectedMode = affectedParcelsMapRef.current && affectedParcelsMapRef.current.size > 0;
     if (!isAffectedMode) {
       return {
-        color: '#0369a1',
-        weight: 1.2,
-        opacity: 0.9,
+        color: '#0284c7', // Keep survey boundary blue
+        weight: 1.5,
+        opacity: 0.90,
         fillColor: '#38bdf8',
-        fillOpacity: 0.16,
+        fillOpacity: 0.08,
         lineJoin: 'round'
       };
     }
@@ -396,11 +577,11 @@ export default function GisMap() {
       };
     }
     return {
-      color: '#0369a1',
-      weight: 1.0,
-      opacity: 0.8,
+      color: '#0284c7', // Keep survey boundary blue
+      weight: 1.5,
+      opacity: 0.90,
       fillColor: '#38bdf8',
-      fillOpacity: 0.12,
+      fillOpacity: 0.08,
       lineJoin: 'round'
     };
   }, []);
@@ -415,13 +596,13 @@ export default function GisMap() {
         if (groupLayer.eachLayer) {
           groupLayer.eachLayer((l) => {
             l.setStyle({
-              color: '#0369a1',
-              weight: 1.0,
-              opacity: 0.8,
+              color: '#0284c7', // Keep survey boundary blue
+              weight: 1.5,
+              opacity: 0.90,
               fillColor: '#38bdf8',
-              fillOpacity: 0.12
+              fillOpacity: 0.08
             });
-            if (l.feature && l.feature.properties) {
+            if (l.feature && l.feature.properties && l.feature.properties.impact_type) {
               delete l.feature.properties.impact_type;
               delete l.feature.properties.affected_area;
               delete l.feature.properties.affected_percentage;
@@ -433,7 +614,6 @@ export default function GisMap() {
     }
   }, [createPopupContent]);
 
-  // Handler for selecting a road from popup
   // Handler for selecting a road from popup or dropdown
   const handleSelectRoad = useCallback((feature, layer) => {
     if (!feature) return;
@@ -452,11 +632,21 @@ export default function GisMap() {
     setCorridorNotice(null);
     setAffectedParcels([]);
     setAffectedSummary(null);
+    setAffectedHissas([]);
+    setAffectedHissaSummary(null);
+    affectedHissasRef.current = [];
+    affectedParcelsMapRef.current = new Map();
+    if (hissaLayerGroupRef.current) {
+      hissaLayerGroupRef.current.clearLayers();
+    }
+    if (updateHissaSubdivisionsRef.current) {
+      updateHissaSubdivisionsRef.current([]);
+    }
     try {
       localStorage.removeItem('landtrack_affected_parcels');
-    } catch (_) {}
+    } catch (_) { }
 
-    // Clean up any existing corridor layer and affected parcels layer
+    // Clean up any existing corridor layer, affected parcels layer, and parcel highlights
     if (corridorLayerRef.current && mapInstanceRef.current) {
       mapInstanceRef.current.removeLayer(corridorLayerRef.current);
       corridorLayerRef.current = null;
@@ -465,6 +655,12 @@ export default function GisMap() {
       mapInstanceRef.current.removeLayer(affectedParcelsLayerRef.current);
       affectedParcelsLayerRef.current = null;
     }
+    if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+      mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+      selectedParcelHighlightRef.current = null;
+    }
+    setSelectedParcel(null);
+
     resetParcelsLayerStyle();
 
     // 2. Close the popup
@@ -533,9 +729,19 @@ export default function GisMap() {
     setCorridorNotice(null);
     setAffectedParcels([]);
     setAffectedSummary(null);
+    setAffectedHissas([]);
+    setAffectedHissaSummary(null);
+    affectedHissasRef.current = [];
+    affectedParcelsMapRef.current = new Map();
+    if (hissaLayerGroupRef.current) {
+      hissaLayerGroupRef.current.clearLayers();
+    }
+    if (updateHissaSubdivisionsRef.current) {
+      updateHissaSubdivisionsRef.current([]);
+    }
     try {
       localStorage.removeItem('landtrack_affected_parcels');
-    } catch (_) {}
+    } catch (_) { }
 
     if (selectedRoadHighlightRef.current && mapInstanceRef.current) {
       mapInstanceRef.current.removeLayer(selectedRoadHighlightRef.current);
@@ -550,6 +756,25 @@ export default function GisMap() {
     if (affectedParcelsLayerRef.current && mapInstanceRef.current) {
       mapInstanceRef.current.removeLayer(affectedParcelsLayerRef.current);
       affectedParcelsLayerRef.current = null;
+    }
+
+    if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+      mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+      selectedParcelHighlightRef.current = null;
+    }
+    setSelectedParcel(null);
+
+    // Close any open popups so Leaflet popup container doesn't block clicks
+    if (mapInstanceRef.current) {
+      mapInstanceRef.current.closePopup();
+    }
+
+    // Ensure roads and parcels layer groups remain safely attached and interactive
+    if (mapInstanceRef.current && roadsLayerGroupRef.current && !mapInstanceRef.current.hasLayer(roadsLayerGroupRef.current)) {
+      roadsLayerGroupRef.current.addTo(mapInstanceRef.current);
+    }
+    if (mapInstanceRef.current && parcelsLayerGroupRef.current && !mapInstanceRef.current.hasLayer(parcelsLayerGroupRef.current)) {
+      parcelsLayerGroupRef.current.addTo(mapInstanceRef.current);
     }
 
     resetParcelsLayerStyle();
@@ -652,6 +877,8 @@ export default function GisMap() {
 
     let parcels = [];
     let summary = { total_affected_parcels: 0, partial_impact_count: 0, full_impact_count: 0 };
+    let hissas = [];
+    let hissaSummary = null;
 
     // 1. Primary: query backend spatial intersection
     try {
@@ -677,6 +904,10 @@ export default function GisMap() {
             partial_impact_count: parcels.filter(p => p.impact_type === 'Partial Impact').length,
             full_impact_count: parcels.filter(p => p.impact_type === 'Full Impact').length
           };
+        }
+        if (data.hissas && data.hissas.length > 0) {
+          hissas = data.hissas;
+          hissaSummary = data.hissa_summary || null;
         }
       }
     } catch (err) {
@@ -836,12 +1067,27 @@ export default function GisMap() {
     setAnalyzingParcels(false);
     setAffectedParcels(parcels);
     setAffectedSummary(summary);
+    setAffectedHissas(hissas);
+    setAffectedHissaSummary(hissaSummary);
+    affectedHissasRef.current = hissas;
+
+    // Automatically ensure Hissa Subdivisions layer is attached to the map and visible
+    if (mapInstanceRef.current && hissaLayerGroupRef.current) {
+      if (!mapInstanceRef.current.hasLayer(hissaLayerGroupRef.current)) {
+        hissaLayerGroupRef.current.addTo(mapInstanceRef.current);
+      }
+      hissaLayerVisibleRef.current = true;
+      setHissaLayerVisible(true);
+      updateHissaSubdivisions(hissas);
+    }
 
     // Save to localStorage so Affected Parcels page tab gets the exact calculated records
     try {
       localStorage.setItem('landtrack_affected_parcels', JSON.stringify({
         parcels,
         summary,
+        hissas,
+        hissaSummary,
         roadName: getRoadNameOnly(selectedRoad),
         roadRef: selectedRoad?.ref || '',
         width: acquisitionWidth,
@@ -944,6 +1190,13 @@ export default function GisMap() {
             },
             mouseout: (e) => {
               affectedLayer.resetStyle(e.target);
+            },
+            popupclose: () => {
+              if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+                mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+                selectedParcelHighlightRef.current = null;
+              }
+              setSelectedParcel(null);
             },
             click: (e) => {
               setSelectedParcel(p);
@@ -1058,10 +1311,11 @@ export default function GisMap() {
 
   // Handler for zoom to a specific affected parcel on the map
   const handleZoomToParcel = (parcel) => {
-    if (!mapInstanceRef.current || !parcel.geometry) return;
+    if (!mapInstanceRef.current || (!parcel.geometry && !parcel.full_geometry)) return;
     try {
       setSelectedParcel(parcel);
-      const pLayer = L.geoJSON(parcel.geometry);
+      const targetGeom = parcel.geometry || parcel.full_geometry;
+      const pLayer = L.geoJSON(targetGeom);
       const b = pLayer.getBounds();
       if (b.isValid()) {
         mapInstanceRef.current.fitBounds(b, { maxZoom: 18, padding: [60, 60] });
@@ -1073,30 +1327,344 @@ export default function GisMap() {
           mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
           selectedParcelHighlightRef.current = null;
         }
-        const hl = L.geoJSON(parcel.geometry, {
-          pane: 'parcelHighlightPane',
-          renderer: parcelHighlightRendererRef.current || undefined,
-          style: {
-            color: '#f97316',
-            weight: 3.5,
-            opacity: 1.0,
-            fillColor: '#fdba74',
-            fillOpacity: 0.45
-          },
-          interactive: false
-        });
-        hl.addTo(mapInstanceRef.current);
-        selectedParcelHighlightRef.current = hl;
+
+        const hlGroup = L.featureGroup();
+        if (parcel.full_geometry) {
+          hlGroup.addLayer(L.geoJSON(parcel.full_geometry, {
+            pane: 'parcelHighlightPane',
+            renderer: parcelHighlightRendererRef.current || undefined,
+            style: {
+              color: '#ca8a04',
+              weight: 2.8,
+              opacity: 1.0,
+              fillColor: '#fef08a',
+              fillOpacity: 0.12
+            },
+            interactive: false
+          }));
+        }
+        if (parcel.geometry) {
+          const isFull = parcel.impact_type === 'Full Impact';
+          hlGroup.addLayer(L.geoJSON(parcel.geometry, {
+            pane: 'parcelHighlightPane',
+            renderer: parcelHighlightRendererRef.current || undefined,
+            style: {
+              color: isFull ? '#7f1d1d' : '#9a3412',
+              weight: 3.2,
+              opacity: 1.0,
+              fillColor: isFull ? '#dc2626' : '#ea580c',
+              fillOpacity: 0.65
+            },
+            interactive: false
+          }));
+        } else if (!parcel.full_geometry) {
+          hlGroup.addLayer(L.geoJSON(parcel.geometry, {
+            pane: 'parcelHighlightPane',
+            renderer: parcelHighlightRendererRef.current || undefined,
+            style: {
+              color: '#f97316',
+              weight: 3.5,
+              opacity: 1.0,
+              fillColor: '#fdba74',
+              fillOpacity: 0.45
+            },
+            interactive: false
+          }));
+        }
+        hlGroup.addTo(mapInstanceRef.current);
+        selectedParcelHighlightRef.current = hlGroup;
 
         // Open popup at parcel center
         const center = b.getCenter();
-        L.popup({ className: 'gov-parcel-popup', maxWidth: 340, minWidth: 280 })
+        L.popup({ className: 'gov-parcel-popup', maxWidth: 360, minWidth: 280 })
           .setLatLng(center)
           .setContent(createPopupContent(parcel))
           .openOn(mapInstanceRef.current);
       }
     } catch { }
   };
+
+  // Progressive Zoom-Based Hissa Subdivision Rendering
+  // Threshold zoom level: when user zooms in to zoom >= 13, individual hissa boundaries are displayed.
+  const HISSA_ZOOM_THRESHOLD = 13;
+
+  const renderHissaSubdivisions = useCallback((viewportFeatures = [], affectedHissas = []) => {
+    if (!hissaLayerGroupRef.current || !mapInstanceRef.current) return;
+    hissaLayerGroupRef.current.clearLayers();
+
+    const affMap = new Map();
+    const combinedFeatures = [];
+
+    // 1. Process affected hissa subdivisions (corridor intersection)
+    if (affectedHissas && affectedHissas.length > 0) {
+      affectedHissas.forEach(h => {
+        if (!h) return;
+        const keyNo = h.hissa_no ? String(h.hissa_no).trim() : null;
+        const keyId = h.id != null ? String(h.id) : null;
+        const keyFid = h.fid != null ? String(h.fid) : null;
+        if (keyNo) affMap.set(keyNo, h);
+        if (keyId) affMap.set(keyId, h);
+        if (keyFid) affMap.set(keyFid, h);
+
+        // Base: Full hissa polygon boundary with dark yellow outline
+        if (h.full_geometry) {
+          combinedFeatures.push({
+            type: 'Feature',
+            id: `aff-boundary-${h.id || h.hissa_no}`,
+            geometry: h.full_geometry,
+            properties: { ...h, _isAffectedBoundary: true }
+          });
+        }
+
+        // Overlay: Highlight actual affected cut portion inside the acquisition corridor
+        if (h.geometry) {
+          combinedFeatures.push({
+            type: 'Feature',
+            id: `aff-cut-${h.id || h.hissa_no}`,
+            geometry: h.geometry,
+            properties: { ...h, _isAffectedCut: true }
+          });
+        }
+      });
+    }
+
+    // 2. Process unaffected hissas in current viewport (displayed when zoomed in)
+    if (viewportFeatures && viewportFeatures.length > 0) {
+      viewportFeatures.forEach(feat => {
+        if (!feat || !feat.geometry) return;
+        const p = feat.properties || {};
+        const keyNo = p.hissa_no ? String(p.hissa_no).trim() : null;
+        const keyId = feat.id != null ? String(feat.id) : null;
+        const keyFid = p.fid != null ? String(p.fid) : null;
+
+        if ((keyNo && affMap.has(keyNo)) || (keyId && affMap.has(keyId)) || (keyFid && affMap.has(keyFid))) {
+          return; // Already rendered with affected hissa styling
+        }
+
+        combinedFeatures.push({
+          type: 'Feature',
+          id: feat.id || p.hissa_no,
+          geometry: feat.geometry,
+          properties: { ...p, _isUnaffectedHissa: true }
+        });
+      });
+    }
+
+    if (combinedFeatures.length === 0) return;
+
+    const geoLayer = L.geoJSON({ type: 'FeatureCollection', features: combinedFeatures }, {
+      pane: 'hissaPane',
+      renderer: hissaRendererRef.current || undefined,
+      style: (feature) => {
+        const p = feature.properties || {};
+        if (p._isAffectedCut) {
+          const isFull = p.impact_type === 'Full Impact';
+          return {
+            color: isFull ? '#b91c1c' : '#c2410c',
+            weight: 1.6,
+            opacity: 1.0,
+            fillColor: isFull ? '#dc2626' : '#ea580c',
+            fillOpacity: isFull ? 0.45 : 0.35,
+            lineJoin: 'round'
+          };
+        }
+        if (p._isAffectedBoundary) {
+          // Preserved full boundary of affected hissa in dark yellow
+          return {
+            color: '#ca8a04',
+            weight: 1.4,
+            opacity: 0.95,
+            fillColor: '#fef08a',
+            fillOpacity: 0.05,
+            lineJoin: 'round'
+          };
+        }
+        // Unaffected Hissa Subdivision when zoomed in:
+        // Dark yellow boundary with subtle light warm yellow fill
+        return {
+          color: '#ca8a04',          // Dark yellow boundary
+          weight: 1.1,               // Clean, visible line weight (~1px)
+          opacity: 0.92,
+          fillColor: '#fef08a',      // Subtle light warm yellow fill
+          fillOpacity: 0.05,
+          lineJoin: 'round',
+          lineCap: 'round'
+        };
+      },
+      onEachFeature: (feature, layer) => {
+        const props = feature.properties || {};
+        layer.bindPopup(createPopupContent(props), {
+          className: 'gov-parcel-popup',
+          maxWidth: 360,
+          minWidth: 280
+        });
+
+        layer.on({
+          mouseover: (e) => {
+            const target = e.target;
+            if (props._isAffectedCut) {
+              target.setStyle({ weight: 2.8, opacity: 1.0, fillOpacity: 0.55 });
+            } else {
+              target.setStyle({
+                color: '#a16207',       // Dark golden bronze on hover
+                weight: 2.2,
+                fillColor: '#fde047',
+                fillOpacity: 0.22
+              });
+            }
+            if (!L.Browser.ie && !L.Browser.opera && !L.Browser.edge) {
+              target.bringToFront();
+            }
+          },
+          mouseout: (e) => {
+            geoLayer.resetStyle(e.target);
+          },
+          click: (e) => {
+            if (e && e.originalEvent) {
+              L.DomEvent.stopPropagation(e.originalEvent);
+            }
+            if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+              mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+              selectedParcelHighlightRef.current = null;
+            }
+            setSelectedParcel(props);
+
+            // HIGHLIGHT ON SELECTION:
+            if (mapInstanceRef.current) {
+              const hlGroup = L.featureGroup();
+
+              if (props._isAffectedCut || props._isAffectedBoundary) {
+                // For affected hissa: highlight full boundary in dark yellow & individual affected cut in red/orange
+                if (props.full_geometry) {
+                  hlGroup.addLayer(L.geoJSON(props.full_geometry, {
+                    pane: 'parcelHighlightPane',
+                    renderer: parcelHighlightRendererRef.current || undefined,
+                    style: {
+                      color: '#ca8a04',
+                      weight: 2.8,
+                      opacity: 1.0,
+                      fillColor: '#fef08a',
+                      fillOpacity: 0.12
+                    },
+                    interactive: false
+                  }));
+                }
+                if (props.geometry) {
+                  const isFull = props.impact_type === 'Full Impact';
+                  hlGroup.addLayer(L.geoJSON(props.geometry, {
+                    pane: 'parcelHighlightPane',
+                    renderer: parcelHighlightRendererRef.current || undefined,
+                    style: {
+                      color: isFull ? '#7f1d1d' : '#9a3412',
+                      weight: 3.2,
+                      opacity: 1.0,
+                      fillColor: isFull ? '#dc2626' : '#ea580c',
+                      fillOpacity: 0.65
+                    },
+                    interactive: false
+                  }));
+                }
+              } else if (feature.geometry) {
+                // For regular hissa subdivision: highlight in rich dark yellow
+                hlGroup.addLayer(L.geoJSON(feature.geometry, {
+                  pane: 'parcelHighlightPane',
+                  renderer: parcelHighlightRendererRef.current || undefined,
+                  style: {
+                    color: '#ca8a04',
+                    weight: 2.8,
+                    opacity: 1.0,
+                    fillColor: '#fde047',
+                    fillOpacity: 0.22
+                  },
+                  interactive: false
+                }));
+              }
+
+              hlGroup.addTo(mapInstanceRef.current);
+              selectedParcelHighlightRef.current = hlGroup;
+            }
+
+            if (layer.openPopup) {
+              layer.openPopup(e.latlng);
+            }
+          },
+          popupclose: () => {
+            if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+              mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+              selectedParcelHighlightRef.current = null;
+            }
+            setSelectedParcel(null);
+          }
+        });
+      }
+    });
+
+    hissaLayerGroupRef.current.addLayer(geoLayer);
+  }, [createPopupContent]);
+
+  // Viewport/Zoom loader - Displays Hissa boundaries when zooming in
+  const updateHissaSubdivisions = useCallback((customAffected = null) => {
+    if (!mapInstanceRef.current || !hissaLayerGroupRef.current) return;
+    if (!hissaLayerVisibleRef.current) {
+      hissaLayerGroupRef.current.clearLayers();
+      return;
+    }
+
+    const currentZoom = mapInstanceRef.current.getZoom();
+    const affected = customAffected || affectedHissasRef.current || [];
+    const hasAffected = affected.length > 0;
+
+    // At low zoom (< 13):
+    if (currentZoom < HISSA_ZOOM_THRESHOLD) {
+      if (hasAffected) {
+        // Keep affected corridor hissas visible along the acquisition buffer
+        renderHissaSubdivisions([], affected);
+      } else {
+        // Clean overview of survey parcels
+        hissaLayerGroupRef.current.clearLayers();
+      }
+      return;
+    }
+
+    // At zoom >= 13: load Hissa subdivisions for current map viewport
+    const bounds = mapInstanceRef.current.getBounds();
+    if (!bounds || !bounds.isValid()) return;
+
+    const minx = bounds.getWest();
+    const miny = bounds.getSouth();
+    const maxx = bounds.getEast();
+    const maxy = bounds.getNorth();
+
+    if (hissaAbortControllerRef.current) {
+      hissaAbortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    hissaAbortControllerRef.current = controller;
+
+    fetch(`${API_BASE}/cadastral/hissas?bbox=${minx},${miny},${maxx},${maxy}&limit=2000`, {
+      signal: controller.signal
+    })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (!data || !data.features || !hissaLayerGroupRef.current) return;
+        renderHissaSubdivisions(data.features, affected);
+      })
+      .catch(err => {
+        if (err.name !== 'AbortError') {
+          console.warn('Could not load hissa subdivisions for viewport:', err);
+        }
+      });
+  }, [renderHissaSubdivisions]);
+
+  // Keep ref up to date
+  useEffect(() => {
+    updateHissaSubdivisionsRef.current = updateHissaSubdivisions;
+  }, [updateHissaSubdivisions]);
+
+  // Render Hissa Subdivisions Layer on Map
+  const renderHissaLayer = useCallback((hissasData = null) => {
+    updateHissaSubdivisions(hissasData);
+  }, [updateHissaSubdivisions]);
 
   // Keep ref up to date
   useEffect(() => {
@@ -1250,6 +1818,13 @@ export default function GisMap() {
               },
               mouseout: (e) => {
                 e.target.setStyle(getParcelStyle(e.target.feature));
+              },
+              popupclose: () => {
+                if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+                  mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+                  selectedParcelHighlightRef.current = null;
+                }
+                setSelectedParcel(null);
               },
               click: (e) => {
                 setSelectedParcel(props);
@@ -1575,17 +2150,16 @@ export default function GisMap() {
     roadsCasingPane.style.zIndex = '358';
     roadsCasingPane.style.pointerEvents = 'none';
 
-    // 2c. Ordinary Roads & highways layer (z-index 360)
+    // 2c. Ordinary Roads & highways layer (z-index 360) - interactive for road selection
     const roadsPane = map.createPane('roadsPane');
     roadsPane.style.zIndex = '360';
-    roadsPane.style.pointerEvents = 'none';
 
     // 3. Acquisition corridor buffer (z-index 420) - above base parcels, beneath affected fills & road
     const corridorPane = map.createPane('corridorPane');
     corridorPane.style.zIndex = '420';
     corridorPane.style.pointerEvents = 'none';
 
-    // 4. Affected parcels priority fills (z-index 450) - transparent fills allow corridor to show through
+    // 4. Affected parcels priority fills & Hissa boundaries (z-index 450) - interactive for popup details
     const affectedParcelsPane = map.createPane('affectedParcelsPane');
     affectedParcelsPane.style.zIndex = '450';
 
@@ -1593,6 +2167,10 @@ export default function GisMap() {
     const parcelHighlightPane = map.createPane('parcelHighlightPane');
     parcelHighlightPane.style.zIndex = '460';
     parcelHighlightPane.style.pointerEvents = 'none';
+
+    // 4c. Hissa Subdivisions Layer (z-index 455) - interactive
+    const hissaPane = map.createPane('hissaPane');
+    hissaPane.style.zIndex = '455';
 
     // 5. Selected road white casing outline (z-index 550) - stands out against corridor
     const selectedRoadCasingPane = map.createPane('selectedRoadCasingPane');
@@ -1611,6 +2189,7 @@ export default function GisMap() {
     parcelHighlightRendererRef.current = L.svg({ pane: 'parcelHighlightPane' });
     corridorRendererRef.current = L.svg({ pane: 'corridorPane' });
     affectedParcelsRendererRef.current = L.svg({ pane: 'affectedParcelsPane' });
+    hissaRendererRef.current = L.svg({ pane: 'hissaPane' });
     roadsCasingRendererRef.current = L.svg({ pane: 'roadsCasingPane' });
     roadsRendererRef.current = L.svg({ pane: 'roadsPane' });
     roadHighlightRendererRef.current = L.svg({ pane: 'roadHighlightPane' });
@@ -1685,6 +2264,15 @@ export default function GisMap() {
     };
     document.addEventListener('click', handleDocumentSelectRoadClick, true);
 
+    // Clean up parcel highlights and selection state whenever any popup is closed
+    map.on('popupclose', () => {
+      if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+        mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+        selectedParcelHighlightRef.current = null;
+      }
+      setSelectedParcel(null);
+    });
+
     // 3. Cadastral Parcels Layer Group
     const parcelsLayerGroup = L.layerGroup();
     parcelsLayerGroup.addTo(map);
@@ -1695,7 +2283,13 @@ export default function GisMap() {
     roadsLayerGroup.addTo(map);
     roadsLayerGroupRef.current = roadsLayerGroup;
 
-    // 5. Add Layer Control (Base maps + Overlays for Cadastral & Roads)
+    // 4b. Hissa Subdivisions Layer Group (default attached for progressive zoom display and corridor intersection)
+    const hissaLayerGroup = L.layerGroup();
+    hissaLayerGroup.addTo(map);
+    hissaLayerGroupRef.current = hissaLayerGroup;
+    hissaLayerVisibleRef.current = true;
+
+    // 5. Add Layer Control (Base maps + Overlays for Cadastral, Roads & Hissas)
     const baseMaps = {
       "OpenStreetMap": osmLayer,
       // "CartoDB Clean Light": cartoLightLayer,
@@ -1704,8 +2298,44 @@ export default function GisMap() {
 
     const overlayMaps = {
       "Roads": roadsLayerGroup,
-      "Cadastral Parcels": parcelsLayerGroup
+      "Cadastral Parcels": parcelsLayerGroup,
+      "Hissa Subdivisions": hissaLayerGroup
     };
+
+    map.on('overlayadd', (e) => {
+      if (e.name === 'Hissa Subdivisions') {
+        hissaLayerVisibleRef.current = true;
+        setHissaLayerVisible(true);
+        if (updateHissaSubdivisionsRef.current) {
+          updateHissaSubdivisionsRef.current();
+        }
+      }
+    });
+
+    map.on('overlayremove', (e) => {
+      if (e.name === 'Hissa Subdivisions') {
+        hissaLayerVisibleRef.current = false;
+        setHissaLayerVisible(false);
+        if (hissaLayerGroupRef.current) {
+          hissaLayerGroupRef.current.clearLayers();
+        }
+      }
+    });
+
+    // Map move & zoom listener for progressive Hissa subdivision loading at high zoom (zoom >= 15)
+    const handleMapMoveOrZoom = () => {
+      if (hissaDebounceTimeoutRef.current) {
+        clearTimeout(hissaDebounceTimeoutRef.current);
+      }
+      hissaDebounceTimeoutRef.current = setTimeout(() => {
+        if (updateHissaSubdivisionsRef.current) {
+          updateHissaSubdivisionsRef.current();
+        }
+      }, 200);
+    };
+
+    map.on('zoomend', handleMapMoveOrZoom);
+    map.on('moveend', handleMapMoveOrZoom);
 
     const layerControl = L.control.layers(baseMaps, overlayMaps, {
       position: 'topright',
@@ -1744,6 +2374,14 @@ export default function GisMap() {
         mapInstanceRef.current.removeLayer(affectedParcelsLayerRef.current);
         affectedParcelsLayerRef.current = null;
       }
+      if (hissaDebounceTimeoutRef.current) {
+        clearTimeout(hissaDebounceTimeoutRef.current);
+      }
+      if (hissaAbortControllerRef.current) {
+        hissaAbortControllerRef.current.abort();
+      }
+      map.off('zoomend', handleMapMoveOrZoom);
+      map.off('moveend', handleMapMoveOrZoom);
       document.removeEventListener('click', handleDocumentSelectRoadClick, true);
       delete window.__landtrackSelectRoad;
       map.remove();
@@ -1752,6 +2390,7 @@ export default function GisMap() {
       parcelHighlightRendererRef.current = null;
       corridorRendererRef.current = null;
       affectedParcelsRendererRef.current = null;
+      hissaRendererRef.current = null;
       roadsCasingRendererRef.current = null;
       roadsRendererRef.current = null;
       roadHighlightRendererRef.current = null;
@@ -2201,7 +2840,10 @@ export default function GisMap() {
 
                   <button
                     type="button"
-                    onClick={handleClearSelectedRoad}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleClearSelectedRoad();
+                    }}
                     className="gov-btn gov-btn-secondary"
                     style={{ padding: '6px 10px', fontSize: '12px' }}
                     title="Deselect Road"
@@ -2319,7 +2961,10 @@ export default function GisMap() {
                   </div>
                   <button
                     type="button"
-                    onClick={handleClearSelectedRoad}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleClearSelectedRoad();
+                    }}
                     title="Deselect Road"
                     style={{
                       background: 'none',
@@ -2499,7 +3144,10 @@ export default function GisMap() {
                   </div>
                   <button
                     type="button"
-                    onClick={handleClearSelectedRoad}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleClearSelectedRoad();
+                    }}
                     title="Close"
                     style={{
                       background: 'none',
@@ -2630,7 +3278,10 @@ export default function GisMap() {
                   </div>
                   <button
                     type="button"
-                    onClick={handleClearSelectedRoad}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleClearSelectedRoad();
+                    }}
                     title="Close"
                     style={{
                       background: 'none',
@@ -2805,7 +3456,7 @@ export default function GisMap() {
                         setAffectedSummary(null);
                         try {
                           localStorage.removeItem('landtrack_affected_parcels');
-                        } catch (_) {}
+                        } catch (_) { }
                         if (corridorLayerRef.current && mapInstanceRef.current) {
                           mapInstanceRef.current.removeLayer(corridorLayerRef.current);
                           corridorLayerRef.current = null;
@@ -2813,6 +3464,14 @@ export default function GisMap() {
                         if (affectedParcelsLayerRef.current && mapInstanceRef.current) {
                           mapInstanceRef.current.removeLayer(affectedParcelsLayerRef.current);
                           affectedParcelsLayerRef.current = null;
+                        }
+                        if (selectedParcelHighlightRef.current && mapInstanceRef.current) {
+                          mapInstanceRef.current.removeLayer(selectedParcelHighlightRef.current);
+                          selectedParcelHighlightRef.current = null;
+                        }
+                        setSelectedParcel(null);
+                        if (mapInstanceRef.current) {
+                          mapInstanceRef.current.closePopup();
                         }
                         resetParcelsLayerStyle();
                       }}
@@ -2995,6 +3654,14 @@ export default function GisMap() {
                     <span style={{ fontWeight: 600, color: '#0f172a' }}>Selected Road</span>
                   </div>
                   <div className="legend-item" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div className="legend-swatch" style={{ border: '2px solid #0284c7', backgroundColor: 'rgba(56, 189, 248, 0.20)' }} />
+                    <span style={{ fontWeight: 600, color: '#0369a1' }}>Survey Parcels (Blue)</span>
+                  </div>
+                  <div className="legend-item" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div className="legend-swatch" style={{ border: '2px solid #ca8a04', backgroundColor: 'rgba(254, 240, 138, 0.40)' }} />
+                    <span style={{ fontWeight: 600, color: '#854d0e' }}>Hissa Subdivisions (Dark Yellow)</span>
+                  </div>
+                  <div className="legend-item" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <div className="legend-swatch" style={{ border: '2px solid #6B7280', backgroundColor: 'rgba(156, 163, 175, 0.40)' }} />
                     <span>Acquisition Corridor ({acquisitionWidth || 30} m)</span>
                   </div>
@@ -3054,48 +3721,107 @@ export default function GisMap() {
             <div className="gov-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
               <div className="gov-card-title">
                 <Database size={16} style={{ color: 'var(--gov-navy)', display: 'inline', marginRight: '6px' }} />
-                AFFECTED PARCELS ASSESSMENT
+                AFFECTED LAND ASSESSMENT
                 <span style={{ marginLeft: '10px', fontSize: '13px', fontWeight: 600, color: '#64748b' }}>
-                  ({affectedParcels.length} Parcels Intersecting Corridor)
+                  ({affectedParcels.length} Survey Parcels{affectedHissas.length > 0 ? ` & ${affectedHissas.length} Hissas` : ''})
                 </span>
               </div>
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <span className="sys-badge" style={{ backgroundColor: '#f1f5f9', color: '#1e293b', border: '1px solid #cbd5e1', fontWeight: 700 }}>
-                  Total: {affectedSummary?.total_affected_parcels ?? affectedParcels.length}
-                </span>
-                <span className="sys-badge" style={{ backgroundColor: '#fef2f2', color: '#DC2626', border: '1px solid #fecaca', fontWeight: 700 }}>
-                  High Priority: {affectedSummary?.high_priority_count ?? affectedParcels.filter(p => p.priority === 'High').length}
-                </span>
-                <span className="sys-badge" style={{ backgroundColor: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', fontWeight: 700 }}>
-                  Med Priority: {affectedSummary?.medium_priority_count ?? affectedParcels.filter(p => p.priority === 'Medium').length}
-                </span>
-                <span className="sys-badge" style={{ backgroundColor: '#eff6ff', color: '#2563EB', border: '1px solid #bfdbfe', fontWeight: 700 }}>
-                  Low Priority: {affectedSummary?.low_priority_count ?? affectedParcels.filter(p => p.priority === 'Low').length}
-                </span>
-                <span className="sys-badge" style={{ backgroundColor: '#fff7ed', color: '#c2410c', border: '1px solid #ffedd5', fontWeight: 700 }}>
-                  Partial: {affectedSummary?.partial_impact_count ?? 0}
-                </span>
-                <span className="sys-badge" style={{ backgroundColor: '#fef2f2', color: '#b91c1c', border: '1px solid #fee2e2', fontWeight: 700 }}>
-                  Full: {affectedSummary?.full_impact_count ?? 0}
-                </span>
+                {analysisLevel === 'parcels' ? (
+                  <>
+                    <span className="sys-badge" style={{ backgroundColor: '#f1f5f9', color: '#1e293b', border: '1px solid #cbd5e1', fontWeight: 700 }}>
+                      Total Parcels: {affectedSummary?.total_affected_parcels ?? affectedParcels.length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fef2f2', color: '#DC2626', border: '1px solid #fecaca', fontWeight: 700 }}>
+                      High Priority: {affectedSummary?.high_priority_count ?? affectedParcels.filter(p => p.priority === 'High').length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fffbeb', color: '#b45309', border: '1px solid #fde68a', fontWeight: 700 }}>
+                      Med Priority: {affectedSummary?.medium_priority_count ?? affectedParcels.filter(p => p.priority === 'Medium').length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#eff6ff', color: '#2563EB', border: '1px solid #bfdbfe', fontWeight: 700 }}>
+                      Low Priority: {affectedSummary?.low_priority_count ?? affectedParcels.filter(p => p.priority === 'Low').length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fff7ed', color: '#c2410c', border: '1px solid #ffedd5', fontWeight: 700 }}>
+                      Partial: {affectedSummary?.partial_impact_count ?? 0}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fef2f2', color: '#b91c1c', border: '1px solid #fee2e2', fontWeight: 700 }}>
+                      Full: {affectedSummary?.full_impact_count ?? 0}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="sys-badge" style={{ backgroundColor: '#f5f3ff', color: '#6d28d9', border: '1px solid #ddd6fe', fontWeight: 700 }}>
+                      Total Hissas: {affectedHissaSummary?.total_affected_hissas ?? affectedHissas.length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fff7ed', color: '#c2410c', border: '1px solid #ffedd5', fontWeight: 700 }}>
+                      Partial: {affectedHissaSummary?.partial_impact_count ?? affectedHissas.filter(h => h.impact_type === 'Partial Impact').length}
+                    </span>
+                    <span className="sys-badge" style={{ backgroundColor: '#fef2f2', color: '#b91c1c', border: '1px solid #fee2e2', fontWeight: 700 }}>
+                      Full: {affectedHissaSummary?.full_impact_count ?? affectedHissas.filter(h => h.impact_type === 'Full Impact').length}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
             <div className="gov-card-body" style={{ padding: '16px' }}>
+              {/* Analysis Level Toggle */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px', paddingBottom: '12px', borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--gov-navy)', marginRight: '4px' }}>
+                  Analysis View:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => { setAnalysisLevel('parcels'); setTableFilter('All'); setTablePage(1); }}
+                  style={{
+                    padding: '5px 14px',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    border: '1px solid var(--border-color)',
+                    backgroundColor: analysisLevel === 'parcels' ? 'var(--gov-navy)' : '#ffffff',
+                    color: analysisLevel === 'parcels' ? '#ffffff' : 'var(--gov-navy)'
+                  }}
+                >
+                  Cadastral Parcels ({affectedParcels.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAnalysisLevel('hissas'); setTableFilter('All'); setTablePage(1); }}
+                  style={{
+                    padding: '5px 14px',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    border: '1px solid var(--border-color)',
+                    backgroundColor: analysisLevel === 'hissas' ? '#6d28d9' : '#ffffff',
+                    color: analysisLevel === 'hissas' ? '#ffffff' : '#6d28d9'
+                  }}
+                >
+                  Hissa Subdivisions ({affectedHissas.length})
+                </button>
+              </div>
+
               {/* Filter and Search Bar */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '12px' }}>
                 <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--gov-navy)', marginRight: '4px' }}>
                     Filter:
                   </span>
-                  {[
+                  {(analysisLevel === 'parcels' ? [
                     { label: 'All', key: 'All', count: affectedParcels.length },
                     { label: 'High Priority', key: 'High Priority', count: affectedSummary?.high_priority_count ?? affectedParcels.filter(p => p.priority === 'High').length },
                     { label: 'Medium Priority', key: 'Medium Priority', count: affectedSummary?.medium_priority_count ?? affectedParcels.filter(p => p.priority === 'Medium').length },
                     { label: 'Low Priority', key: 'Low Priority', count: affectedSummary?.low_priority_count ?? affectedParcels.filter(p => p.priority === 'Low').length },
                     { label: 'Partial Impact', key: 'Partial Impact', count: affectedSummary?.partial_impact_count ?? 0 },
                     { label: 'Full Impact', key: 'Full Impact', count: affectedSummary?.full_impact_count ?? 0 }
-                  ].map((item) => (
+                  ] : [
+                    { label: 'All', key: 'All', count: affectedHissas.length },
+                    { label: 'Partial Impact', key: 'Partial Impact', count: affectedHissaSummary?.partial_impact_count ?? affectedHissas.filter(h => h.impact_type === 'Partial Impact').length },
+                    { label: 'Full Impact', key: 'Full Impact', count: affectedHissaSummary?.full_impact_count ?? affectedHissas.filter(h => h.impact_type === 'Full Impact').length }
+                  ]).map((item) => (
                     <button
                       key={item.key}
                       type="button"
@@ -3122,7 +3848,7 @@ export default function GisMap() {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <input
                     type="text"
-                    placeholder="Search Parcel ID / Survey No..."
+                    placeholder={analysisLevel === 'parcels' ? "Search Parcel ID / Survey No..." : "Search Hissa No / Survey No / Owner..."}
                     value={tableSearch}
                     onChange={(e) => {
                       setTableSearch(e.target.value);
@@ -3134,14 +3860,14 @@ export default function GisMap() {
                       border: '1px solid #cbd5e1',
                       borderRadius: '4px',
                       outline: 'none',
-                      width: '240px'
+                      width: '260px'
                     }}
                   />
                 </div>
               </div>
 
               {/* Table */}
-              {(() => {
+              {analysisLevel === 'parcels' ? (() => {
                 const filtered = affectedParcels.filter(p => {
                   if (tableFilter === 'High Priority' && p.priority !== 'High') return false;
                   if (tableFilter === 'Medium Priority' && p.priority !== 'Medium') return false;
@@ -3342,13 +4068,201 @@ export default function GisMap() {
                     )}
                   </div>
                 );
+              })() : (() => {
+                const filteredHissas = affectedHissas.filter(h => {
+                  if (tableFilter === 'Partial Impact' && h.impact_type !== 'Partial Impact') return false;
+                  if (tableFilter === 'Full Impact' && h.impact_type !== 'Full Impact') return false;
+                  if (tableSearch.trim()) {
+                    const q = tableSearch.trim().toLowerCase();
+                    const matchHissa = String(h.hissa_no || '').toLowerCase().includes(q);
+                    const matchSurv = String(h.survey_no || h.survey_number || '').toLowerCase().includes(q);
+                    const matchOwner = String(h.owner_name || '').toLowerCase().includes(q) ||
+                      String(h.owner_name || '').replace(/\s+\d+$/, '').toLowerCase().includes(q);
+                    const matchParent = String(h.parent_parcel_id || '').toLowerCase().includes(q);
+                    return matchHissa || matchSurv || matchOwner || matchParent;
+                  }
+                  return true;
+                });
+
+                const pageSize = 10;
+                const totalPages = Math.max(1, Math.ceil(filteredHissas.length / pageSize));
+                const currentPage = Math.min(tablePage, totalPages);
+                const startIdx = (currentPage - 1) * pageSize;
+                const paginatedHissas = filteredHissas.slice(startIdx, startIdx + pageSize);
+
+                return (
+                  <div>
+                    <div className="gov-table-wrapper" style={{ overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: '4px' }}>
+                      <table className="gov-table" style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                        <thead>
+                          <tr style={{ backgroundColor: '#f5f3ff', borderBottom: '2px solid #ddd6fe' }}>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6' }}>Sl. No.</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6' }}>Survey Number</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6' }}>Hissa Number</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6' }}>Parent Parcel ID</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6' }}>Owner Name</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6', textAlign: 'right' }}>Total Area (m²)</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6', textAlign: 'right' }}>Affected Area (m²)</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6', textAlign: 'right' }}>Affected Percentage</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6', textAlign: 'center' }}>Impact Type</th>
+                            <th style={{ padding: '10px 12px', fontSize: '12px', fontWeight: 700, color: '#5b21b6', textAlign: 'center' }}>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {paginatedHissas.length > 0 ? (
+                            paginatedHissas.map((h, idx) => {
+                              const isFull = h.impact_type === 'Full Impact';
+                              return (
+                                <tr
+                                  key={h.id || h.hissa_no || idx}
+                                  onClick={() => handleZoomToParcel(h)}
+                                  title="Click to view and highlight this Hissa's affected area on the map"
+                                  style={{
+                                    backgroundColor: idx % 2 === 0 ? '#ffffff' : '#faf5ff',
+                                    borderBottom: '1px solid #f3e8ff',
+                                    cursor: 'pointer',
+                                    transition: 'background-color 0.15s ease'
+                                  }}
+                                  onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#ede9fe'; }}
+                                  onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = idx % 2 === 0 ? '#ffffff' : '#faf5ff'; }}
+                                >
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', color: '#64748b' }}>
+                                    {startIdx + idx + 1}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
+                                    {h.survey_no || h.survey_number}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', fontWeight: 700, fontFamily: 'monospace', color: '#6d28d9' }}>
+                                    {h.hissa_no}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12px', color: '#475569' }}>
+                                    {h.parent_parcel_id || 'Not Available'}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', fontWeight: 600, color: '#1e293b' }}>
+                                    {h.owner_name && h.owner_name !== 'None' && h.owner_name !== 'Not Available'
+                                      ? String(h.owner_name).replace(/\s+\d+$/, '').trim()
+                                      : (h.owner_name || 'Not Available')}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', textAlign: 'right', color: '#334155' }}>
+                                    {Number(h.total_area).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', textAlign: 'right', fontWeight: 700, color: isFull ? '#b91c1c' : '#c2410c' }}>
+                                    {Number(h.affected_area).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td style={{ padding: '10px 12px', fontSize: '12.5px', textAlign: 'right', fontWeight: 700 }}>
+                                    <span style={{
+                                      display: 'inline-block',
+                                      padding: '2px 8px',
+                                      borderRadius: '4px',
+                                      backgroundColor: isFull ? '#fee2e2' : '#ffedd5',
+                                      color: isFull ? '#991b1b' : '#9a3412'
+                                    }}>
+                                      {Number(h.affected_percentage).toFixed(2)}%
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                                    <span style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '4px',
+                                      padding: '3px 9px',
+                                      borderRadius: '12px',
+                                      fontSize: '11.5px',
+                                      fontWeight: 700,
+                                      backgroundColor: isFull ? '#fef2f2' : '#fff7ed',
+                                      color: isFull ? '#b91c1c' : '#c2410c',
+                                      border: `1px solid ${isFull ? '#fecaca' : '#fed7aa'}`
+                                    }}>
+                                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: isFull ? '#dc2626' : '#ea580c' }} />
+                                      {h.impact_type}
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleZoomToParcel(h)}
+                                      title="Center and zoom map on this Hissa subdivision"
+                                      style={{
+                                        padding: '4px 10px',
+                                        fontSize: '11px',
+                                        fontWeight: 600,
+                                        backgroundColor: '#ede9fe',
+                                        border: '1px solid #c4b5fd',
+                                        borderRadius: '4px',
+                                        color: '#5b21b6',
+                                        cursor: 'pointer'
+                                      }}
+                                    >
+                                      Zoom to Map
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          ) : (
+                            <tr>
+                              <td colSpan="10" style={{ textAlign: 'center', padding: '24px', color: '#64748b', fontSize: '13px' }}>
+                                No matching affected Hissa subdivisions found for the current search/filter.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Pagination Controls */}
+                    {totalPages > 1 && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '12px', fontSize: '12px', color: '#64748b' }}>
+                        <div>
+                          Showing {startIdx + 1}–{Math.min(startIdx + pageSize, filteredHissas.length)} of {filteredHissas.length} affected Hissas
+                        </div>
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            type="button"
+                            disabled={currentPage === 1}
+                            onClick={() => setTablePage(p => Math.max(1, p - 1))}
+                            style={{
+                              padding: '4px 10px',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '4px',
+                              backgroundColor: currentPage === 1 ? '#f1f5f9' : '#ffffff',
+                              cursor: currentPage === 1 ? 'not-allowed' : 'pointer',
+                              fontSize: '11.5px',
+                              fontWeight: 600
+                            }}
+                          >
+                            Previous
+                          </button>
+                          <span style={{ padding: '4px 8px', fontWeight: 700, color: '#5b21b6' }}>
+                            Page {currentPage} of {totalPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={currentPage === totalPages}
+                            onClick={() => setTablePage(p => Math.min(totalPages, p + 1))}
+                            style={{
+                              padding: '4px 10px',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '4px',
+                              backgroundColor: currentPage === totalPages ? '#f1f5f9' : '#ffffff',
+                              cursor: currentPage === totalPages ? 'not-allowed' : 'pointer',
+                              fontSize: '11.5px',
+                              fontWeight: 600
+                            }}
+                          >
+                            Next
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
               })()}
             </div>
           </div>
         )
       }
 
-
-    </div >
+    </div>
   );
 }

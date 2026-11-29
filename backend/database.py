@@ -1,5 +1,7 @@
+import os
 import logging
-from sqlalchemy import create_engine, text
+from datetime import datetime
+from sqlalchemy import create_engine, text, Column, Integer, String, Float, DateTime, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from config import Config
 
@@ -7,6 +9,72 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 Base = declarative_base()
+
+
+class CompensationRecord(Base):
+    """
+    Persisted Compensation Evaluation Record for an affected parcel or hissa subdivision.
+    Stores Land Acquisition Officer estimates according to RFCTLARR principles.
+    """
+    __tablename__ = 'compensation_records'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    parcel_id = Column(String(100), index=True, nullable=False)
+    survey_number = Column(String(100), index=True, nullable=True)
+    hissa_number = Column(String(100), index=True, nullable=True)
+    village_name = Column(String(150), nullable=True)
+    total_area = Column(Float, nullable=False, default=0.0)
+    affected_area = Column(Float, nullable=False, default=0.0)
+    affected_percentage = Column(Float, nullable=False, default=0.0)
+    
+    # Financial parameters
+    market_rate = Column(Float, nullable=False, default=1200.0)         # ₹/m²
+    land_value = Column(Float, nullable=False, default=0.0)             # Affected Area * Market Rate
+    multiplication_factor = Column(Float, nullable=False, default=1.5)  # RFCTLARR Multiplier
+    asset_value = Column(Float, nullable=False, default=0.0)           # Trees, structures, etc.
+    base_compensation = Column(Float, nullable=False, default=0.0)     # (Land Value * Factor) + Asset Value
+    solatium = Column(Float, nullable=False, default=0.0)              # 100% of Base Compensation
+    additional_amount = Column(Float, nullable=False, default=0.0)     # Statutory interest / addl amount
+    estimated_compensation = Column(Float, nullable=False, default=0.0)# Base + Solatium + Addl
+    
+    # Context
+    road_name = Column(String(255), nullable=True)
+    road_ref = Column(String(50), nullable=True)
+    corridor_width = Column(Float, nullable=True, default=30.0)
+    officer_name = Column(String(100), nullable=True, default='Land Acquisition Officer')
+    officer_notes = Column(Text, nullable=True)
+    status = Column(String(50), nullable=False, default='Preliminary Estimate')
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "parcel_id": self.parcel_id,
+            "survey_number": self.survey_number or "Not Available",
+            "hissa_number": self.hissa_number,
+            "village_name": self.village_name or "Puttur",
+            "total_area": round(float(self.total_area or 0.0), 2),
+            "affected_area": round(float(self.affected_area or 0.0), 2),
+            "affected_percentage": round(float(self.affected_percentage or 0.0), 2),
+            "market_rate": round(float(self.market_rate or 0.0), 2),
+            "land_value": round(float(self.land_value or 0.0), 2),
+            "multiplication_factor": round(float(self.multiplication_factor or 1.5), 2),
+            "asset_value": round(float(self.asset_value or 0.0), 2),
+            "base_compensation": round(float(self.base_compensation or 0.0), 2),
+            "solatium": round(float(self.solatium or 0.0), 2),
+            "additional_amount": round(float(self.additional_amount or 0.0), 2),
+            "estimated_compensation": round(float(self.estimated_compensation or 0.0), 2),
+            "road_name": self.road_name,
+            "road_ref": self.road_ref,
+            "corridor_width": self.corridor_width,
+            "officer_name": self.officer_name,
+            "officer_notes": self.officer_notes,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None
+        }
+
 
 _engine = None
 _SessionLocal = None
@@ -28,9 +96,20 @@ def get_engine(force=False):
                 max_overflow=10,
                 connect_args={"connect_timeout": 2}
             )
+            # Verify connectivity
+            with _engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
         except Exception as e:
-            logger.warning(f"Could not initialize PostgreSQL engine: {e}")
-            _engine = None
+            logger.warning(f"Could not initialize PostgreSQL engine: {e}. Utilizing SQLite local storage fallback.")
+            sqlite_path = os.path.join(Config.BASE_DIR, 'backend', 'landtrack.db')
+            _engine = create_engine(f"sqlite:///{sqlite_path}", echo=False)
+            
+        # Ensure schema tables exist
+        try:
+            Base.metadata.create_all(bind=_engine)
+        except Exception as e:
+            logger.warning(f"Could not auto-create database tables on engine: {e}")
+            
     return _engine
 
 def get_session():
@@ -41,6 +120,13 @@ def get_session():
     if _SessionLocal is None:
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     return _SessionLocal()
+
+def init_db():
+    """Initializes tables on the current active database engine."""
+    engine = get_engine()
+    if engine is not None:
+        Base.metadata.create_all(bind=engine)
+        logger.info("Database tables initialized successfully.")
 
 import time
 

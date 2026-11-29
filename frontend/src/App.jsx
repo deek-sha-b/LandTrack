@@ -5,6 +5,7 @@ import Home from './pages/Home';
 import Dashboard from './pages/Dashboard';
 import GisMap from './pages/GisMap';
 import AffectedParcels from './pages/AffectedParcels';
+import CompensationEstimation from './pages/CompensationEstimation';
 import Reports from './pages/Reports';
 import About from './pages/About';
 
@@ -31,6 +32,8 @@ export default function App() {
         return <GisMap />;
       case 'affected-parcels':
         return <AffectedParcels onNavigateToMap={navigateToMap} />;
+      case 'compensation':
+        return <CompensationEstimation onNavigateToMap={navigateToMap} />;
       case 'reports':
         return <Reports onNavigateToMap={navigateToMap} />;
       case 'about':
