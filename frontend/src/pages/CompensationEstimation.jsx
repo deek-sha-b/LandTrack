@@ -27,6 +27,7 @@ const PUTTUR_VILLAGE_DEFAULT_RATES = {
 
 const DEFAULT_MARKET_RATE = 1200.0;
 const DEFAULT_MULTIPLICATION_FACTOR = 1.5;
+const DEFAULT_SOLATIUM_PERCENTAGE = 100.0;
 
 function getVillageRate(villageName) {
   if (!villageName) return DEFAULT_MARKET_RATE;
@@ -38,7 +39,8 @@ function getVillageRate(villageName) {
 }
 
 export default function CompensationEstimation({ onNavigateToMap }) {
-  const [activeLevel, setActiveLevel] = useState('parcels'); // 'parcels' | 'hissas'
+  // Default to hissas schedule if hissas exist
+  const [activeLevel, setActiveLevel] = useState('hissas'); // 'hissas' | 'parcels'
   const [roadInfo, setRoadInfo] = useState(null);
   const [parcels, setParcels] = useState([]);
   const [hissas, setHissas] = useState([]);
@@ -47,10 +49,12 @@ export default function CompensationEstimation({ onNavigateToMap }) {
   const [sortKey, setSortKey] = useState('compensation_desc');
   const [page, setPage] = useState(1);
   const [pageSize] = useState(15);
+  const [expandedRow, setExpandedRow] = useState(null);
 
   // Global batch controls
   const [batchMarketRate, setBatchMarketRate] = useState('');
   const [batchMultFactor, setBatchMultFactor] = useState('');
+  const [batchSolatiumPct, setBatchSolatiumPct] = useState('');
   const [saveStatus, setSaveStatus] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -68,20 +72,118 @@ export default function CompensationEstimation({ onNavigateToMap }) {
             calculatedAt: parsed.updatedAt || new Date().toISOString()
           });
 
-          // Initialize parcels with compensation fields if not already populated
+          // 1. DEDUPLICATE & FILTER AFFECTED HISSAS
+          // Only calculate compensation for genuinely affected hissas (affected_area > 0)
+          // Strictly use the actual affected area of that Hissa, never the complete survey or parent area!
+          const rawHissas = parsed.hissas || [];
+          const seenHissaKeys = new Set();
+          const uniqueAffectedHissas = [];
+
+          for (const h of rawHissas) {
+            const hNo = String(h.hissa_number || h.hissa_no || '').trim();
+            const sNo = String(h.survey_number || h.survey_no || '').trim();
+            const pId = String(h.id || h.fid || '').trim();
+            const uniqueKey = hNo ? `${sNo}_${hNo}` : `${pId}_${sNo}`;
+
+            if (seenHissaKeys.has(uniqueKey)) continue;
+            seenHissaKeys.add(uniqueKey);
+
+            // Extract ACTUAL affected area in square metres
+            const affAreaRaw = Number(h.affected_area != null ? h.affected_area : h.affected_land_area);
+            const affArea = (!isNaN(affAreaRaw) && affAreaRaw > 0) ? Math.round(affAreaRaw * 100) / 100 : 0;
+
+            // Only include affected hissas (affected_area > 0)
+            if (affArea <= 0) continue;
+
+            const totAreaRaw = Number(h.total_area != null ? h.total_area : (h.area_sqm != null ? h.area_sqm : affArea));
+            const totArea = (!isNaN(totAreaRaw) && totAreaRaw > 0) ? Math.round(totAreaRaw * 100) / 100 : affArea;
+            const validAffArea = Math.min(affArea, totArea);
+
+            uniqueAffectedHissas.push({
+              ...h,
+              affected_area: validAffArea,
+              total_area: totArea
+            });
+          }
+
+          const initHissas = uniqueAffectedHissas.map((h, idx) => {
+            const village = h.village || h.village_name || 'Puttur';
+            const defaultRate = getVillageRate(village);
+            const mRate = h.market_rate != null ? Number(h.market_rate) : defaultRate;
+            const mult = h.multiplication_factor != null ? Number(h.multiplication_factor) : DEFAULT_MULTIPLICATION_FACTOR;
+            const solPct = h.solatium_percentage != null ? Number(h.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
+            const assetVal = h.asset_value != null ? Number(h.asset_value) : 0;
+            const addlAmt = h.additional_amount != null ? Number(h.additional_amount) : 0;
+            const affArea = h.affected_area;
+
+            // Step 1: Land Market Value = Actual Affected Area (m²) × Guidance Market Rate (₹/m²)
+            const landVal = Math.round(affArea * mRate);
+            // Step 2: Base Compensation = (Land Value × Multiplication Factor) + Asset Value
+            const baseComp = Math.round((landVal * mult) + assetVal);
+            // Step 3: Solatium = Base Compensation × Solatium Percentage
+            const solatium = Math.round(baseComp * (solPct / 100.0));
+            // Step 4: Estimated Compensation = Base Compensation + Solatium + Applicable Additional Amount
+            const estComp = Math.round(baseComp + solatium + addlAmt);
+
+            return {
+              ...h,
+              id: h.id || `HISSA-${h.survey_number}_${h.hissa_number}_${idx}`,
+              village: village,
+              market_rate: mRate,
+              multiplication_factor: mult,
+              solatium_percentage: solPct,
+              asset_value: assetVal,
+              additional_amount: addlAmt,
+              land_value: landVal,
+              base_compensation: baseComp,
+              solatium: solatium,
+              estimated_compensation: estComp
+            };
+          });
+          setHissas(initHissas);
+
+          // 2. DEDUPLICATE & FILTER AFFECTED PARCELS (Parent level)
           const rawParcels = parsed.parcels || [];
-          const initParcels = rawParcels.map((p, idx) => {
-            const village = p.village || 'Puttur';
+          const seenParcelKeys = new Set();
+          const uniqueAffectedParcels = [];
+
+          for (const p of rawParcels) {
+            const pId = String(p.id || p.parcel_id || p.fid || '').trim();
+            const sNo = String(p.survey_number || p.survey_no || '').trim();
+            const uniqueKey = pId || sNo;
+
+            if (seenParcelKeys.has(uniqueKey)) continue;
+            seenParcelKeys.add(uniqueKey);
+
+            const affAreaRaw = Number(p.affected_area != null ? p.affected_area : p.affected_land_area);
+            const affArea = (!isNaN(affAreaRaw) && affAreaRaw > 0) ? Math.round(affAreaRaw * 100) / 100 : 0;
+
+            if (affArea <= 0) continue;
+
+            const totAreaRaw = Number(p.total_area != null ? p.total_area : (p.area_sqm != null ? p.area_sqm : affArea));
+            const totArea = (!isNaN(totAreaRaw) && totAreaRaw > 0) ? Math.round(totAreaRaw * 100) / 100 : affArea;
+            const validAffArea = Math.min(affArea, totArea);
+
+            uniqueAffectedParcels.push({
+              ...p,
+              affected_area: validAffArea,
+              total_area: totArea
+            });
+          }
+
+          const initParcels = uniqueAffectedParcels.map((p, idx) => {
+            const village = p.village || p.village_name || 'Puttur';
             const defaultRate = getVillageRate(village);
             const mRate = p.market_rate != null ? Number(p.market_rate) : defaultRate;
             const mult = p.multiplication_factor != null ? Number(p.multiplication_factor) : DEFAULT_MULTIPLICATION_FACTOR;
+            const solPct = p.solatium_percentage != null ? Number(p.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
             const assetVal = p.asset_value != null ? Number(p.asset_value) : 0;
             const addlAmt = p.additional_amount != null ? Number(p.additional_amount) : 0;
-            const affArea = Number(p.affected_area) || 0;
+            const affArea = p.affected_area;
 
             const landVal = Math.round(affArea * mRate);
             const baseComp = Math.round((landVal * mult) + assetVal);
-            const solatium = Math.round(baseComp * 1.0);
+            const solatium = Math.round(baseComp * (solPct / 100.0));
             const estComp = Math.round(baseComp + solatium + addlAmt);
 
             return {
@@ -90,6 +192,7 @@ export default function CompensationEstimation({ onNavigateToMap }) {
               village: village,
               market_rate: mRate,
               multiplication_factor: mult,
+              solatium_percentage: solPct,
               asset_value: assetVal,
               additional_amount: addlAmt,
               land_value: landVal,
@@ -100,37 +203,12 @@ export default function CompensationEstimation({ onNavigateToMap }) {
           });
           setParcels(initParcels);
 
-          // Initialize hissas if present
-          const rawHissas = parsed.hissas || [];
-          const initHissas = rawHissas.map((h, idx) => {
-            const village = h.village || 'Puttur';
-            const defaultRate = getVillageRate(village);
-            const mRate = h.market_rate != null ? Number(h.market_rate) : defaultRate;
-            const mult = h.multiplication_factor != null ? Number(h.multiplication_factor) : DEFAULT_MULTIPLICATION_FACTOR;
-            const assetVal = h.asset_value != null ? Number(h.asset_value) : 0;
-            const addlAmt = h.additional_amount != null ? Number(h.additional_amount) : 0;
-            const affArea = Number(h.affected_area) || 0;
-
-            const landVal = Math.round(affArea * mRate);
-            const baseComp = Math.round((landVal * mult) + assetVal);
-            const solatium = Math.round(baseComp * 1.0);
-            const estComp = Math.round(baseComp + solatium + addlAmt);
-
-            return {
-              ...h,
-              id: h.id || `HISSA-${h.survey_number}_${h.hissa_number}_${idx}`,
-              village: village,
-              market_rate: mRate,
-              multiplication_factor: mult,
-              asset_value: assetVal,
-              additional_amount: addlAmt,
-              land_value: landVal,
-              base_compensation: baseComp,
-              solatium: solatium,
-              estimated_compensation: estComp
-            };
-          });
-          setHissas(initHissas);
+          // If hissas exist, prioritize hissa schedule; otherwise fallback to parcels
+          if (initHissas.length > 0) {
+            setActiveLevel('hissas');
+          } else {
+            setActiveLevel('parcels');
+          }
         }
       } catch (err) {
         console.error('Error loading affected parcels for compensation:', err);
@@ -153,20 +231,21 @@ export default function CompensationEstimation({ onNavigateToMap }) {
         const numVal = Math.max(0, parseFloat(value) || 0);
         updated[field] = numVal;
 
-        // Recalculate 4-step RFCTLARR
+        // Recalculate 4-step RFCTLARR strictly based on actual affected area in square metres
         const affArea = Number(updated.affected_area) || 0;
         const mRate = Number(updated.market_rate) || 0;
         const mult = Number(updated.multiplication_factor) || DEFAULT_MULTIPLICATION_FACTOR;
+        const solPct = updated.solatium_percentage != null ? Number(updated.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
         const assetVal = Number(updated.asset_value) || 0;
         const addlAmt = Number(updated.additional_amount) || 0;
 
-        // Step 1: Land Market Value = Affected Area × Market Rate per m²
+        // Step 1: Land Market Value = Actual Affected Area (m²) × Market Rate (₹/m²)
         const landVal = Math.round(affArea * mRate);
         // Step 2: Base Compensation = (Land Value × Multiplication Factor) + Asset Value
         const baseComp = Math.round((landVal * mult) + assetVal);
-        // Step 3: Solatium = Base Compensation × 100%
-        const solatium = Math.round(baseComp * 1.0);
-        // Step 4: Estimated Compensation = Base Compensation + Solatium + Additional Amount
+        // Step 3: Solatium = Base Compensation × Solatium Percentage
+        const solatium = Math.round(baseComp * (solPct / 100.0));
+        // Step 4: Estimated Compensation = Base Compensation + Solatium + Applicable Additional Amount
         const estComp = Math.round(baseComp + solatium + addlAmt);
 
         updated.land_value = landVal;
@@ -189,12 +268,13 @@ export default function CompensationEstimation({ onNavigateToMap }) {
       return prevList.map(item => {
         const affArea = Number(item.affected_area) || 0;
         const mult = Number(item.multiplication_factor) || DEFAULT_MULTIPLICATION_FACTOR;
+        const solPct = item.solatium_percentage != null ? Number(item.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
         const assetVal = Number(item.asset_value) || 0;
         const addlAmt = Number(item.additional_amount) || 0;
 
         const landVal = Math.round(affArea * rate);
         const baseComp = Math.round((landVal * mult) + assetVal);
-        const solatium = Math.round(baseComp * 1.0);
+        const solatium = Math.round(baseComp * (solPct / 100.0));
         const estComp = Math.round(baseComp + solatium + addlAmt);
 
         return {
@@ -220,12 +300,13 @@ export default function CompensationEstimation({ onNavigateToMap }) {
       return prevList.map(item => {
         const affArea = Number(item.affected_area) || 0;
         const mRate = Number(item.market_rate) || 0;
+        const solPct = item.solatium_percentage != null ? Number(item.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
         const assetVal = Number(item.asset_value) || 0;
         const addlAmt = Number(item.additional_amount) || 0;
 
         const landVal = Math.round(affArea * mRate);
         const baseComp = Math.round((landVal * mult) + assetVal);
-        const solatium = Math.round(baseComp * 1.0);
+        const solatium = Math.round(baseComp * (solPct / 100.0));
         const estComp = Math.round(baseComp + solatium + addlAmt);
 
         return {
@@ -241,6 +322,38 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     setBatchMultFactor('');
   };
 
+  // Apply Uniform Solatium Percentage to all rows in active table
+  const applyBatchSolatiumPct = () => {
+    const solPct = parseFloat(batchSolatiumPct);
+    if (isNaN(solPct) || solPct < 0) return;
+
+    const listSetter = activeLevel === 'parcels' ? setParcels : setHissas;
+    listSetter(prevList => {
+      return prevList.map(item => {
+        const affArea = Number(item.affected_area) || 0;
+        const mRate = Number(item.market_rate) || 0;
+        const mult = Number(item.multiplication_factor) || DEFAULT_MULTIPLICATION_FACTOR;
+        const assetVal = Number(item.asset_value) || 0;
+        const addlAmt = Number(item.additional_amount) || 0;
+
+        const landVal = Math.round(affArea * mRate);
+        const baseComp = Math.round((landVal * mult) + assetVal);
+        const solatium = Math.round(baseComp * (solPct / 100.0));
+        const estComp = Math.round(baseComp + solatium + addlAmt);
+
+        return {
+          ...item,
+          solatium_percentage: solPct,
+          land_value: landVal,
+          base_compensation: baseComp,
+          solatium: solatium,
+          estimated_compensation: estComp
+        };
+      });
+    });
+    setBatchSolatiumPct('');
+  };
+
   // Reset to Baseline Guidance Rates (Puttur Taluk Government rates)
   const resetToGuidanceRates = () => {
     const listSetter = activeLevel === 'parcels' ? setParcels : setHissas;
@@ -248,19 +361,21 @@ export default function CompensationEstimation({ onNavigateToMap }) {
       return prevList.map(item => {
         const defaultRate = getVillageRate(item.village);
         const mult = DEFAULT_MULTIPLICATION_FACTOR;
+        const solPct = DEFAULT_SOLATIUM_PERCENTAGE;
         const assetVal = 0;
         const addlAmt = 0;
         const affArea = Number(item.affected_area) || 0;
 
         const landVal = Math.round(affArea * defaultRate);
         const baseComp = Math.round((landVal * mult) + assetVal);
-        const solatium = Math.round(baseComp * 1.0);
+        const solatium = Math.round(baseComp * (solPct / 100.0));
         const estComp = Math.round(baseComp + solatium + addlAmt);
 
         return {
           ...item,
           market_rate: defaultRate,
           multiplication_factor: mult,
+          solatium_percentage: solPct,
           asset_value: assetVal,
           additional_amount: addlAmt,
           land_value: landVal,
@@ -278,24 +393,21 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     if (currentList.length === 0) return;
 
     setIsSaving(true);
-    setSaveStatus(null);
     try {
       const response = await fetch(`${API_BASE}/compensation/save`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          parcels: currentList,
-          road_details: {
-            road_name: roadInfo?.roadName,
-            road_ref: roadInfo?.roadRef,
-            width: roadInfo?.width
-          }
+          records: currentList,
+          road_name: roadInfo?.roadName || 'Highway Alignment',
+          road_ref: roadInfo?.roadRef || '',
+          corridor_width: roadInfo?.width || 30
         })
       });
 
       const data = await response.json();
       if (response.ok && data.success) {
-        setSaveStatus({ success: true, message: `Successfully persisted ${data.count} compensation records to the database.` });
+        setSaveStatus({ success: true, message: `Successfully persisted ${data.count} compensation records to database.` });
       } else {
         setSaveStatus({ success: false, message: data.error || 'Failed to persist records to database.' });
       }
@@ -307,7 +419,7 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     }
   };
 
-  // Active dataset
+  // Active dataset: Hissas or Survey Parcels
   const activeDataset = activeLevel === 'parcels' ? parcels : hissas;
 
   // Filter & Search
@@ -345,13 +457,15 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     return filteredData.slice(start, start + pageSize);
   }, [filteredData, page, pageSize]);
 
-  // Executive Dashboard Summary Metrics
+  // Executive Dashboard Summary Metrics: Verified to prevent duplicate area aggregation
   const summaryMetrics = useMemo(() => {
     if (activeDataset.length === 0) {
       return {
         totalParcels: 0,
         totalAffectedArea: 0,
         totalLandValue: 0,
+        totalBaseComp: 0,
+        totalSolatium: 0,
         totalEstimatedCompensation: 0,
         highestCompensation: 0,
         highestParcelName: '—',
@@ -361,6 +475,8 @@ export default function CompensationEstimation({ onNavigateToMap }) {
 
     let totArea = 0;
     let totLandVal = 0;
+    let totBaseComp = 0;
+    let totSol = 0;
     let totEstComp = 0;
     let maxComp = 0;
     let maxParcelName = '—';
@@ -368,10 +484,14 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     for (const item of activeDataset) {
       const a = Number(item.affected_area) || 0;
       const lv = Number(item.land_value) || 0;
+      const bc = Number(item.base_compensation) || 0;
+      const sol = Number(item.solatium) || 0;
       const ec = Number(item.estimated_compensation) || 0;
 
       totArea += a;
       totLandVal += lv;
+      totBaseComp += bc;
+      totSol += sol;
       totEstComp += ec;
 
       if (ec > maxComp) {
@@ -386,8 +506,10 @@ export default function CompensationEstimation({ onNavigateToMap }) {
 
     return {
       totalParcels: activeDataset.length,
-      totalAffectedArea: Math.round(totArea * 10) / 10,
+      totalAffectedArea: Math.round(totArea * 100) / 100,
       totalLandValue: totLandVal,
+      totalBaseComp: totBaseComp,
+      totalSolatium: totSol,
       totalEstimatedCompensation: totEstComp,
       highestCompensation: maxComp,
       highestParcelName: maxParcelName,
@@ -402,14 +524,14 @@ export default function CompensationEstimation({ onNavigateToMap }) {
         <div>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
             <span style={{ backgroundColor: '#0284c7', color: '#fff', fontSize: '10.5px', fontWeight: 800, padding: '2px 8px', borderRadius: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-              RFCTLARR 2013 Valuation
+              RFCTLARR 2013 Statutory Valuation
             </span>
             <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 600 }}>
               Puttur Taluk, Karnataka
             </span>
           </div>
           <h1 style={{ fontSize: '24px', fontWeight: 800, color: 'var(--gov-navy)', margin: '0 0 6px 0' }}>
-            Parcel-wise Compensation Estimation
+            Hissa-Wise Compensation Calculation
           </h1>
           <div style={{ fontSize: '13px', color: '#475569' }}>
             Selected Alignment: <strong style={{ color: '#0f172a' }}>{roadInfo?.roadName || 'Pending Selection'}</strong>
@@ -475,24 +597,51 @@ export default function CompensationEstimation({ onNavigateToMap }) {
 
       {/* Statutory Legal Disclaimer Notice */}
       <div style={{
-        padding: '10px 14px',
+        padding: '12px 16px',
         backgroundColor: '#f8fafc',
         borderLeft: '4px solid #0284c7',
         border: '1px solid #e2e8f0',
-        borderRadius: '4px',
+        borderRadius: '6px',
         fontSize: '12px',
         color: '#475569',
         marginBottom: '20px',
-        lineHeight: '1.5'
+        lineHeight: '1.6'
       }}>
-        <strong>Statutory Valuation Framework:</strong> Compensation estimation follows the four-step formulation specified under the <em>Right to Fair Compensation and Transparency in Land Acquisition, Rehabilitation and Resettlement Act (RFCTLARR), 2013</em> and Karnataka rules: (1) Land Market Value = Affected Area &times; Market Rate; (2) Base Compensation = (Land Value &times; Multiplication Factor) + Asset Value; (3) Solatium = Base Compensation &times; 100%; (4) Estimated Compensation = Base Compensation + Solatium + Applicable Additional Amount. <em>All values are preliminary estimates for administrative planning, subject to statutory Joint Measurement Survey (JMS) and formal award inquiry.</em>
+        <strong>Statutory Valuation Methodology (RFCTLARR Act 2013 &amp; Karnataka Rules):</strong>
+        <div style={{ marginTop: '4px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' }}>
+          <div><strong>Step 1:</strong> Land Value = Actual Affected Area (m²) &times; Market Rate (₹/m²)</div>
+          <div><strong>Step 2:</strong> Base Comp. = (Land Value &times; Mult. Factor) + Asset Value</div>
+          <div><strong>Step 3:</strong> Solatium = Base Comp. &times; Solatium % (Default 100%)</div>
+          <div><strong>Step 4:</strong> Total Award = Base Comp. + Solatium + Addl. Amount</div>
+        </div>
+        <div style={{ marginTop: '6px', fontSize: '11px', color: '#0369a1', fontStyle: 'italic' }}>
+          * Calculated strictly on the actual severed portion in square metres for each individual Hissa subdivision. Parent parcel areas and unaffected holdings are completely excluded to prevent inflated or duplicate awards.
+        </div>
       </div>
 
-      {/* Level Selection Tabs: Survey Parcels vs Hissa Subdivisions */}
+      {/* Level Selection Tabs: Primary Hissa Subdivisions vs Survey Parcels */}
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', borderBottom: '2px solid #e2e8f0', paddingBottom: '8px' }}>
         <button
           type="button"
-          onClick={() => { setActiveLevel('parcels'); setPage(1); }}
+          onClick={() => { setActiveLevel('hissas'); setPage(1); setExpandedRow(null); }}
+          style={{
+            padding: '8px 18px',
+            fontSize: '13px',
+            fontWeight: 700,
+            borderRadius: '6px',
+            cursor: 'pointer',
+            border: activeLevel === 'hissas' ? '1px solid #059669' : '1px solid #cbd5e1',
+            backgroundColor: activeLevel === 'hissas' ? '#059669' : '#fff',
+            color: activeLevel === 'hissas' ? '#fff' : '#475569',
+            boxShadow: activeLevel === 'hissas' ? '0 2px 4px rgba(5, 150, 105, 0.25)' : 'none'
+          }}
+        >
+          Individual Hissa Subdivisions Schedule ({hissas.length} Affected)
+        </button>
+
+        <button
+          type="button"
+          onClick={() => { setActiveLevel('parcels'); setPage(1); setExpandedRow(null); }}
           style={{
             padding: '8px 18px',
             fontSize: '13px',
@@ -505,32 +654,12 @@ export default function CompensationEstimation({ onNavigateToMap }) {
             boxShadow: activeLevel === 'parcels' ? '0 2px 4px rgba(2, 132, 199, 0.25)' : 'none'
           }}
         >
-          Survey Parcels Schedule ({parcels.length})
+          Primary Survey Parcels Schedule ({parcels.length} Affected)
         </button>
-
-        {hissas.length > 0 && (
-          <button
-            type="button"
-            onClick={() => { setActiveLevel('hissas'); setPage(1); }}
-            style={{
-              padding: '8px 18px',
-              fontSize: '13px',
-              fontWeight: 700,
-              borderRadius: '6px',
-              cursor: 'pointer',
-              border: activeLevel === 'hissas' ? '1px solid #059669' : '1px solid #cbd5e1',
-              backgroundColor: activeLevel === 'hissas' ? '#059669' : '#fff',
-              color: activeLevel === 'hissas' ? '#fff' : '#475569',
-              boxShadow: activeLevel === 'hissas' ? '0 2px 4px rgba(5, 150, 105, 0.25)' : 'none'
-            }}
-          >
-            Hissa Subdivisions Schedule ({hissas.length})
-          </button>
-        )}
       </div>
 
       {/* =======================================================
-          SECTION 4: COMPENSATION DASHBOARD SUMMARY CARDS
+          SECTION: SEPARATE COMBINED TOTAL FOR ALL AFFECTED HISSAS
           ======================================================= */}
       <div className="grid-6 report-summary-grid" style={{
         display: 'grid',
@@ -538,23 +667,23 @@ export default function CompensationEstimation({ onNavigateToMap }) {
         gap: '14px',
         marginBottom: '24px'
       }}>
-        {/* Card 1: Total Affected Parcels */}
+        {/* Card 1: Total Affected Hissas */}
         <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #0284c7' }}>
           <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Affected Parcels
+            {activeLevel === 'hissas' ? 'Affected Hissas' : 'Affected Parcels'}
           </div>
           <div style={{ fontSize: '24px', fontWeight: 800, color: '#0f172a' }}>
             {summaryMetrics.totalParcels > 0 ? summaryMetrics.totalParcels : '--'}
           </div>
           <div style={{ fontSize: '11px', color: '#0284c7', marginTop: '2px', fontWeight: 600 }}>
-            {activeLevel === 'parcels' ? 'Cadastral Parcels' : 'Hissa Subdivisions'}
+            {activeLevel === 'hissas' ? 'Sub-Cadastral Units' : 'Cadastral Boundaries'}
           </div>
         </div>
 
-        {/* Card 2: Total Affected Land Area */}
+        {/* Card 2: Total Affected Area in m² */}
         <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #0284c7' }}>
           <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Total Affected Area
+            Combined Affected Area
           </div>
           <div style={{ fontSize: '22px', fontWeight: 800, color: '#0f172a' }}>
             {summaryMetrics.totalAffectedArea > 0 ? `${summaryMetrics.totalAffectedArea.toLocaleString('en-IN')} m²` : '-- m²'}
@@ -564,65 +693,65 @@ export default function CompensationEstimation({ onNavigateToMap }) {
           </div>
         </div>
 
-        {/* Card 3: Total Estimated Land Value */}
+        {/* Card 3: Total Land Market Value */}
         <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #0d9488' }}>
           <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Total Land Market Value
+            Combined Land Value
           </div>
           <div style={{ fontSize: '22px', fontWeight: 800, color: '#0f766e' }}>
             {summaryMetrics.totalLandValue > 0 ? `₹ ${summaryMetrics.totalLandValue.toLocaleString('en-IN')}` : '₹ 0'}
           </div>
           <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-            Base Land Valuation
+            Base Land Market Value
           </div>
         </div>
 
-        {/* Card 4: Total Estimated Compensation */}
+        {/* Card 4: Combined Total Solatium Award */}
+        <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #6366f1' }}>
+          <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
+            Combined Solatium Award
+          </div>
+          <div style={{ fontSize: '22px', fontWeight: 800, color: '#4338ca' }}>
+            {summaryMetrics.totalSolatium > 0 ? `₹ ${summaryMetrics.totalSolatium.toLocaleString('en-IN')}` : '₹ 0'}
+          </div>
+          <div style={{ fontSize: '11px', color: '#6366f1', marginTop: '2px', fontWeight: 600 }}>
+            Statutory Solatium
+          </div>
+        </div>
+
+        {/* Card 5: Separate Combined Total for All Affected Hissa Parcels */}
         <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #16a34a', backgroundColor: '#f0fdf4' }}>
           <div style={{ fontSize: '11px', fontWeight: 800, color: '#166534', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Total Estimated Comp.
+            Combined Total Award
           </div>
           <div style={{ fontSize: '24px', fontWeight: 800, color: '#15803d' }}>
             {summaryMetrics.totalEstimatedCompensation > 0 ? `₹ ${summaryMetrics.totalEstimatedCompensation.toLocaleString('en-IN')}` : '₹ 0'}
           </div>
           <div style={{ fontSize: '11px', color: '#166534', marginTop: '2px', fontWeight: 700 }}>
-            Includes 100% Solatium
+            Total for All Affected Hissas
           </div>
         </div>
 
-        {/* Card 5: Highest Estimated Parcel Compensation */}
+        {/* Card 6: Average Per Parcel */}
         <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #b45309' }}>
           <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Highest Compensation
+            Average Award
           </div>
           <div style={{ fontSize: '20px', fontWeight: 800, color: '#b45309' }}>
-            {summaryMetrics.highestCompensation > 0 ? `₹ ${summaryMetrics.highestCompensation.toLocaleString('en-IN')}` : '₹ 0'}
-          </div>
-          <div style={{ fontSize: '10.5px', color: '#78350f', marginTop: '2px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={summaryMetrics.highestParcelName}>
-            {summaryMetrics.highestParcelName}
-          </div>
-        </div>
-
-        {/* Card 6: Average Estimated Compensation */}
-        <div className="gov-card" style={{ padding: '14px', textAlign: 'center', borderTop: '3px solid #4f46e5' }}>
-          <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.3px', marginBottom: '4px' }}>
-            Average Per Parcel
-          </div>
-          <div style={{ fontSize: '20px', fontWeight: 800, color: '#4338ca' }}>
             {summaryMetrics.averageCompensation > 0 ? `₹ ${summaryMetrics.averageCompensation.toLocaleString('en-IN')}` : '₹ 0'}
           </div>
-          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-            Mean parcel award
+          <div style={{ fontSize: '10.5px', color: '#78350f', marginTop: '2px', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={summaryMetrics.highestParcelName}>
+            Highest: {summaryMetrics.highestParcelName}
           </div>
         </div>
       </div>
 
       {/* =======================================================
-          SECTION 1: BATCH COMPENSATION INPUT & ADJUSTMENT TOOLBAR
+          SECTION: BATCH PARAMETER CONFIGURATION CONTROLS
           ======================================================= */}
       <div className="gov-card" style={{ padding: '14px 18px', marginBottom: '20px', backgroundColor: '#ffffff' }}>
         <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--gov-navy)', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '10px' }}>
-          Rate &amp; Parameter Configuration (Competent Officer Controls)
+          Valuation Parameter Configuration (Editable Competent Officer Controls)
         </div>
 
         <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -645,7 +774,7 @@ export default function CompensationEstimation({ onNavigateToMap }) {
               style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 700, backgroundColor: '#0284c7', color: '#fff', borderRadius: '4px' }}
               onClick={applyBatchMarketRate}
             >
-              Apply to All
+              Apply
             </button>
           </div>
 
@@ -653,14 +782,14 @@ export default function CompensationEstimation({ onNavigateToMap }) {
 
           {/* Batch Multiplication Factor */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>Multiplication Factor:</span>
+            <span style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>Multiplier:</span>
             <input
               type="number"
               step="0.1"
               placeholder="1.5"
               value={batchMultFactor}
               onChange={(e) => setBatchMultFactor(e.target.value)}
-              style={{ width: '65px', padding: '5px 8px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '4px' }}
+              style={{ width: '60px', padding: '5px 8px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '4px' }}
             />
             <button
               type="button"
@@ -668,7 +797,30 @@ export default function CompensationEstimation({ onNavigateToMap }) {
               style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 700, backgroundColor: '#0284c7', color: '#fff', borderRadius: '4px' }}
               onClick={applyBatchMultFactor}
             >
-              Apply to All
+              Apply
+            </button>
+          </div>
+
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#e2e8f0' }} />
+
+          {/* Batch Solatium Percentage */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>Solatium %:</span>
+            <input
+              type="number"
+              step="5"
+              placeholder="100"
+              value={batchSolatiumPct}
+              onChange={(e) => setBatchSolatiumPct(e.target.value)}
+              style={{ width: '60px', padding: '5px 8px', fontSize: '12px', border: '1px solid #cbd5e1', borderRadius: '4px' }}
+            />
+            <button
+              type="button"
+              className="gov-btn"
+              style={{ padding: '5px 10px', fontSize: '11.5px', fontWeight: 700, backgroundColor: '#0284c7', color: '#fff', borderRadius: '4px' }}
+              onClick={applyBatchSolatiumPct}
+            >
+              Apply
             </button>
           </div>
 
@@ -688,7 +840,7 @@ export default function CompensationEstimation({ onNavigateToMap }) {
       </div>
 
       {/* =======================================================
-          SECTION 3: PARCEL-WISE RESULTS TABLE & CONTROLS
+          SECTION: PARCEL-WISE RESULTS TABLE & DETAILED BREAKDOWN
           ======================================================= */}
       <div className="gov-card" style={{ padding: '18px', backgroundColor: '#ffffff' }}>
         {/* Table Filters & Search */}
@@ -748,22 +900,27 @@ export default function CompensationEstimation({ onNavigateToMap }) {
           <table className="gov-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
             <thead>
               <tr style={{ backgroundColor: '#f8fafc', borderBottom: '2px solid #cbd5e1' }}>
-                <th style={{ padding: '10px 8px', textAlign: 'center', width: '40px' }}>Sl.</th>
+                <th style={{ padding: '10px 8px', textAlign: 'center', width: '35px' }}>Sl.</th>
                 <th style={{ padding: '10px 8px' }}>Survey No.</th>
                 {activeLevel === 'hissas' && <th style={{ padding: '10px 8px' }}>Hissa No.</th>}
                 {activeLevel === 'hissas' && <th style={{ padding: '10px 8px' }}>Owner Name</th>}
                 <th style={{ padding: '10px 8px' }}>Village</th>
                 <th style={{ padding: '10px 8px', textAlign: 'right' }}>Total Area (m²)</th>
-                <th style={{ padding: '10px 8px', textAlign: 'right' }}>Affected Area (m²)</th>
+                <th style={{ padding: '10px 8px', textAlign: 'right', backgroundColor: '#fff7ed', color: '#c2410c', fontWeight: 800 }}>
+                  Actual Affected Area (m²) *
+                </th>
                 <th style={{ padding: '10px 8px', textAlign: 'right' }}>Affected %</th>
-                <th style={{ padding: '10px 8px', textAlign: 'right', minWidth: '100px' }}>Market Rate (₹/m²) *</th>
+                <th style={{ padding: '10px 8px', textAlign: 'right', minWidth: '95px' }}>Market Rate (₹/m²) *</th>
                 <th style={{ padding: '10px 8px', textAlign: 'right' }}>Land Value (₹)</th>
-                <th style={{ padding: '10px 8px', textAlign: 'center', width: '70px' }}>Mult. Factor *</th>
-                <th style={{ padding: '10px 8px', textAlign: 'right', minWidth: '90px' }}>Asset Value (₹) *</th>
-                <th style={{ padding: '10px 8px', textAlign: 'right' }}>Solatium (100%)</th>
+                <th style={{ padding: '10px 8px', textAlign: 'center', width: '60px' }}>Mult. *</th>
+                <th style={{ padding: '10px 8px', textAlign: 'center', width: '65px' }}>Sol. % *</th>
+                <th style={{ padding: '10px 8px', textAlign: 'right', minWidth: '85px' }}>Asset (₹) *</th>
+                <th style={{ padding: '10px 8px', textAlign: 'right', minWidth: '85px' }}>Addl. (₹) *</th>
+                <th style={{ padding: '10px 8px', textAlign: 'right' }}>Solatium (₹)</th>
                 <th style={{ padding: '10px 8px', textAlign: 'right', backgroundColor: '#f0fdf4', color: '#166534', fontWeight: 800 }}>
                   Estimated Comp. (₹)
                 </th>
+                <th style={{ padding: '10px 8px', textAlign: 'center', width: '65px' }}>Details</th>
               </tr>
             </thead>
             <tbody>
@@ -772,146 +929,323 @@ export default function CompensationEstimation({ onNavigateToMap }) {
                   const sl = (page - 1) * pageSize + idx + 1;
                   const isFull = item.impact_type === 'Full Impact';
                   const sNo = item.survey_number && String(item.survey_number).trim() !== '0' ? item.survey_number : 'Not Available';
-                  const hNo = item.hissa_number || '—';
+                  const hNo = item.hissa_number || item.hissa_no || '—';
                   const rawOwner = item.owner_name && item.owner_name !== 'None' ? item.owner_name : 'Private Owner';
                   const cleanOwner = String(rawOwner).replace(/\s+\d+$/, '').trim();
+                  const isExpanded = expandedRow === item.id;
+
+                  const affArea = Number(item.affected_area || 0);
+                  const mRate = Number(item.market_rate || 0);
+                  const mult = Number(item.multiplication_factor || DEFAULT_MULTIPLICATION_FACTOR);
+                  const solPct = item.solatium_percentage != null ? Number(item.solatium_percentage) : DEFAULT_SOLATIUM_PERCENTAGE;
+                  const assetVal = Number(item.asset_value || 0);
+                  const addlAmt = Number(item.additional_amount || 0);
+                  const landVal = Number(item.land_value || 0);
+                  const baseComp = Number(item.base_compensation || 0);
+                  const solatium = Number(item.solatium || 0);
+                  const estComp = Number(item.estimated_compensation || 0);
 
                   return (
-                    <tr key={item.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                      <td style={{ textAlign: 'center', color: '#64748b' }}>{sl}</td>
-                      <td style={{ fontWeight: 700, color: '#0f172a' }}>{sNo}</td>
-                      {activeLevel === 'hissas' && (
-                        <td>
-                          <span style={{
-                            fontWeight: 700,
-                            fontFamily: 'monospace',
-                            color: '#0284c7',
-                            backgroundColor: '#f0f9ff',
-                            padding: '2px 6px',
-                            borderRadius: '4px',
-                            border: '1px solid #bae6fd'
-                          }}>
-                            {hNo}
-                          </span>
-                        </td>
-                      )}
-                      {activeLevel === 'hissas' && (
-                        <td style={{ fontWeight: 600, color: '#1e293b' }}>{cleanOwner}</td>
-                      )}
-                      <td>{item.village || 'Puttur'}</td>
-                      <td style={{ textAlign: 'right', color: '#64748b' }}>
-                        {Number(item.total_area || 0).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
-                      </td>
-                      <td style={{ textAlign: 'right', fontWeight: 700, color: isFull ? '#b91c1c' : '#c2410c' }}>
-                        {Number(item.affected_area || 0).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
-                      </td>
-                      <td style={{ textAlign: 'right', fontWeight: 700 }}>
-                        {Number(item.affected_percentage || 0).toFixed(2)}%
-                      </td>
-
-                      {/* Editable Market Rate per m² */}
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center' }}>
-                          <span style={{ fontSize: '11px', color: '#64748b', marginRight: '3px' }}>₹</span>
-                          <input
-                            type="number"
-                            min="0"
-                            step="50"
-                            value={item.market_rate != null ? item.market_rate : ''}
-                            onChange={(e) => handleFieldChange(item.id, 'market_rate', e.target.value)}
-                            style={{
-                              width: '80px',
-                              textAlign: 'right',
-                              padding: '3px 6px',
-                              fontSize: '11.5px',
+                    <React.Fragment key={item.id}>
+                      <tr style={{
+                        borderBottom: isExpanded ? 'none' : '1px solid #f1f5f9',
+                        backgroundColor: isExpanded ? '#f8fafc' : (idx % 2 === 0 ? '#ffffff' : '#fafafa')
+                      }}>
+                        <td style={{ textAlign: 'center', color: '#64748b' }}>{sl}</td>
+                        <td style={{ fontWeight: 700, color: '#0f172a' }}>{sNo}</td>
+                        {activeLevel === 'hissas' && (
+                          <td>
+                            <span style={{
                               fontWeight: 700,
-                              color: '#0f172a',
-                              border: '1px solid #cbd5e1',
-                              borderRadius: '4px'
-                            }}
-                            title="Edit market rate per square metre"
-                          />
-                        </div>
-                      </td>
+                              fontFamily: 'monospace',
+                              color: '#0284c7',
+                              backgroundColor: '#f0f9ff',
+                              padding: '2px 6px',
+                              borderRadius: '4px',
+                              border: '1px solid #bae6fd'
+                            }}>
+                              {hNo}
+                            </span>
+                          </td>
+                        )}
+                        {activeLevel === 'hissas' && (
+                          <td style={{ fontWeight: 600, color: '#1e293b' }}>{cleanOwner}</td>
+                        )}
+                        <td>{item.village || 'Puttur'}</td>
 
-                      {/* Land Market Value = Affected Area × Market Rate */}
-                      <td style={{ textAlign: 'right', fontWeight: 600, color: '#0f766e' }}>
-                        ₹ {Number(item.land_value || 0).toLocaleString('en-IN')}
-                      </td>
+                        {/* Total Area */}
+                        <td style={{ textAlign: 'right', color: '#64748b' }}>
+                          {Number(item.total_area || 0).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                        </td>
 
-                      {/* Editable Multiplication Factor */}
-                      <td style={{ textAlign: 'center' }}>
-                        <input
-                          type="number"
-                          min="1.0"
-                          max="2.5"
-                          step="0.1"
-                          value={item.multiplication_factor != null ? item.multiplication_factor : DEFAULT_MULTIPLICATION_FACTOR}
-                          onChange={(e) => handleFieldChange(item.id, 'multiplication_factor', e.target.value)}
-                          style={{
-                            width: '50px',
-                            textAlign: 'center',
-                            padding: '3px 4px',
-                            fontSize: '11.5px',
-                            border: '1px solid #cbd5e1',
-                            borderRadius: '4px'
-                          }}
-                          title="Multiplication factor (1.0 - 2.0 under RFCTLARR Act)"
-                        />
-                      </td>
+                        {/* ACTUAL Affected Area in m² */}
+                        <td style={{ textAlign: 'right', fontWeight: 800, color: isFull ? '#b91c1c' : '#c2410c', backgroundColor: '#fff7ed' }}>
+                          {affArea.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m²
+                        </td>
 
-                      {/* Editable Asset Value */}
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center' }}>
-                          <span style={{ fontSize: '11px', color: '#64748b', marginRight: '3px' }}>₹</span>
+                        {/* Affected % */}
+                        <td style={{ textAlign: 'right', fontWeight: 700 }}>
+                          {Number(item.affected_percentage || 0).toFixed(2)}%
+                        </td>
+
+                        {/* Editable Market Rate per m² */}
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center' }}>
+                            <span style={{ fontSize: '11px', color: '#64748b', marginRight: '2px' }}>₹</span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="50"
+                              value={item.market_rate != null ? item.market_rate : ''}
+                              onChange={(e) => handleFieldChange(item.id, 'market_rate', e.target.value)}
+                              style={{
+                                width: '75px',
+                                textAlign: 'right',
+                                padding: '3px 4px',
+                                fontSize: '11.5px',
+                                fontWeight: 700,
+                                color: '#0f172a',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: '4px'
+                              }}
+                              title="Edit guidance market rate per square metre"
+                            />
+                          </div>
+                        </td>
+
+                        {/* Land Value = Affected Area × Market Rate */}
+                        <td style={{ textAlign: 'right', fontWeight: 600, color: '#0f766e' }}>
+                          ₹ {landVal.toLocaleString('en-IN')}
+                        </td>
+
+                        {/* Editable Multiplication Factor */}
+                        <td style={{ textAlign: 'center' }}>
                           <input
                             type="number"
-                            min="0"
-                            step="1000"
-                            value={item.asset_value != null ? item.asset_value : 0}
-                            onChange={(e) => handleFieldChange(item.id, 'asset_value', e.target.value)}
+                            min="1.0"
+                            max="2.5"
+                            step="0.1"
+                            value={item.multiplication_factor != null ? item.multiplication_factor : DEFAULT_MULTIPLICATION_FACTOR}
+                            onChange={(e) => handleFieldChange(item.id, 'multiplication_factor', e.target.value)}
                             style={{
-                              width: '75px',
-                              textAlign: 'right',
-                              padding: '3px 6px',
+                              width: '46px',
+                              textAlign: 'center',
+                              padding: '3px 2px',
                               fontSize: '11.5px',
                               border: '1px solid #cbd5e1',
                               borderRadius: '4px'
                             }}
-                            title="Asset value (structures, wells, trees, immovable assets)"
+                            title="Multiplication factor (1.0 - 2.0 under RFCTLARR Act)"
                           />
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* Solatium (100% of Base Compensation) */}
-                      <td style={{ textAlign: 'right', fontWeight: 600, color: '#1e293b' }}>
-                        ₹ {Number(item.solatium || 0).toLocaleString('en-IN')}
-                      </td>
+                        {/* Editable Solatium Percentage */}
+                        <td style={{ textAlign: 'center' }}>
+                          <input
+                            type="number"
+                            min="0"
+                            max="200"
+                            step="5"
+                            value={item.solatium_percentage != null ? item.solatium_percentage : DEFAULT_SOLATIUM_PERCENTAGE}
+                            onChange={(e) => handleFieldChange(item.id, 'solatium_percentage', e.target.value)}
+                            style={{
+                              width: '46px',
+                              textAlign: 'center',
+                              padding: '3px 2px',
+                              fontSize: '11.5px',
+                              border: '1px solid #cbd5e1',
+                              borderRadius: '4px'
+                            }}
+                            title="Solatium percentage (Default 100%)"
+                          />
+                        </td>
 
-                      {/* Total Estimated Compensation */}
-                      <td style={{ textAlign: 'right', fontWeight: 800, color: '#15803d', backgroundColor: '#f0fdf4' }}>
-                        ₹ {Number(item.estimated_compensation || 0).toLocaleString('en-IN')}
-                      </td>
-                    </tr>
+                        {/* Editable Asset Value */}
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center' }}>
+                            <span style={{ fontSize: '11px', color: '#64748b', marginRight: '2px' }}>₹</span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="1000"
+                              value={item.asset_value != null ? item.asset_value : 0}
+                              onChange={(e) => handleFieldChange(item.id, 'asset_value', e.target.value)}
+                              style={{
+                                width: '65px',
+                                textAlign: 'right',
+                                padding: '3px 4px',
+                                fontSize: '11.5px',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: '4px'
+                              }}
+                              title="Asset value (trees, wells, structures)"
+                            />
+                          </div>
+                        </td>
+
+                        {/* Editable Additional Amount */}
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center' }}>
+                            <span style={{ fontSize: '11px', color: '#64748b', marginRight: '2px' }}>₹</span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="1000"
+                              value={item.additional_amount != null ? item.additional_amount : 0}
+                              onChange={(e) => handleFieldChange(item.id, 'additional_amount', e.target.value)}
+                              style={{
+                                width: '65px',
+                                textAlign: 'right',
+                                padding: '3px 4px',
+                                fontSize: '11.5px',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: '4px'
+                              }}
+                              title="Applicable additional statutory amount"
+                            />
+                          </div>
+                        </td>
+
+                        {/* Solatium (Base Comp × Solatium %) */}
+                        <td style={{ textAlign: 'right', fontWeight: 600, color: '#1e293b' }}>
+                          ₹ {solatium.toLocaleString('en-IN')}
+                        </td>
+
+                        {/* Estimated Compensation Award */}
+                        <td style={{ textAlign: 'right', fontWeight: 800, color: '#15803d', backgroundColor: '#f0fdf4' }}>
+                          ₹ {estComp.toLocaleString('en-IN')}
+                        </td>
+
+                        {/* Details Breakdown Toggle */}
+                        <td style={{ textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedRow(isExpanded ? null : item.id)}
+                            style={{
+                              padding: '3px 6px',
+                              fontSize: '11px',
+                              fontWeight: 700,
+                              borderRadius: '4px',
+                              border: isExpanded ? '1px solid #0284c7' : '1px solid #cbd5e1',
+                              backgroundColor: isExpanded ? '#0284c7' : '#ffffff',
+                              color: isExpanded ? '#ffffff' : '#0284c7',
+                              cursor: 'pointer'
+                            }}
+                            title="Toggle step-by-step mathematical calculation breakdown"
+                          >
+                            {isExpanded ? 'Hide' : 'Steps'}
+                          </button>
+                        </td>
+                      </tr>
+
+                      {/* DETAILED CALCULATION BREAKDOWN ROW */}
+                      {isExpanded && (
+                        <tr style={{ backgroundColor: '#f8fafc', borderBottom: '2px solid #cbd5e1' }}>
+                          <td colSpan={activeLevel === 'hissas' ? 17 : 15} style={{ padding: '14px 20px' }}>
+                            <div style={{
+                              backgroundColor: '#ffffff',
+                              border: '1px solid #bae6fd',
+                              borderRadius: '6px',
+                              padding: '12px 16px',
+                              fontSize: '12px'
+                            }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e0f2fe', paddingBottom: '6px', marginBottom: '8px' }}>
+                                <span style={{ fontWeight: 800, color: '#0369a1', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                                  Detailed RFCTLARR Statutory Calculation Breakdown &mdash; {activeLevel === 'hissas' ? `Hissa ${hNo} (Survey ${sNo})` : `Survey ${sNo}`}
+                                </span>
+                                <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                  Landholder: <strong>{cleanOwner}</strong> &bull; Village: <strong>{item.village || 'Puttur'}</strong>
+                                </span>
+                              </div>
+
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '12px', lineHeight: '1.6' }}>
+                                <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
+                                  <div style={{ fontWeight: 700, color: '#0f766e' }}>Step 1: Land Market Value</div>
+                                  <div>= Actual Affected Area (m²) &times; Market Rate (₹/m²)</div>
+                                  <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                                    = {affArea.toLocaleString('en-IN')} m² &times; ₹ {mRate.toLocaleString('en-IN')} = <span style={{ color: '#0f766e' }}>₹ {landVal.toLocaleString('en-IN')}</span>
+                                  </div>
+                                  <div style={{ fontSize: '10.5px', color: '#64748b' }}>(Total parcel area {Number(item.total_area || 0).toLocaleString()} m² is not used)</div>
+                                </div>
+
+                                <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
+                                  <div style={{ fontWeight: 700, color: '#0369a1' }}>Step 2: Base Compensation</div>
+                                  <div>= (Land Value &times; Multiplier Factor) + Asset Value</div>
+                                  <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                                    = (₹ {landVal.toLocaleString('en-IN')} &times; {mult}x) + ₹ {assetVal.toLocaleString('en-IN')} = <span style={{ color: '#0369a1' }}>₹ {baseComp.toLocaleString('en-IN')}</span>
+                                  </div>
+                                </div>
+
+                                <div style={{ background: '#f8fafc', padding: '8px 10px', borderRadius: '4px', border: '1px solid #e2e8f0' }}>
+                                  <div style={{ fontWeight: 700, color: '#4338ca' }}>Step 3: Mandatory Solatium</div>
+                                  <div>= Base Compensation &times; Solatium Percentage ({solPct}%)</div>
+                                  <div style={{ fontWeight: 700, color: '#0f172a' }}>
+                                    = ₹ {baseComp.toLocaleString('en-IN')} &times; {solPct}% = <span style={{ color: '#4338ca' }}>₹ {solatium.toLocaleString('en-IN')}</span>
+                                  </div>
+                                </div>
+
+                                <div style={{ background: '#f0fdf4', padding: '8px 10px', borderRadius: '4px', border: '1px solid #86efac' }}>
+                                  <div style={{ fontWeight: 800, color: '#15803d' }}>Step 4: Total Statutory Award</div>
+                                  <div>= Base Comp. + Solatium + Addl. Amount</div>
+                                  <div style={{ fontWeight: 800, color: '#15803d', fontSize: '13px' }}>
+                                    = ₹ {baseComp.toLocaleString('en-IN')} + ₹ {solatium.toLocaleString('en-IN')} + ₹ {addlAmt.toLocaleString('en-IN')} = ₹ {estComp.toLocaleString('en-IN')}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })
               ) : (
                 <tr>
-                  <td colSpan={activeLevel === 'hissas' ? 14 : 12} style={{ textAlign: 'center', padding: '36px', color: '#64748b' }}>
+                  <td colSpan={activeLevel === 'hissas' ? 17 : 15} style={{ textAlign: 'center', padding: '36px', color: '#64748b' }}>
                     {activeDataset.length === 0
-                      ? 'No affected parcels found in current analysis. Please navigate to View Map, select a highway road corridor, and click Find Affected Parcels.'
-                      : 'No parcels matched the filter criteria.'}
+                      ? 'No affected hissas found. Please navigate to View Map, select a highway road corridor, and click Find Affected Parcels.'
+                      : 'No records matched the filter criteria.'}
                   </td>
                 </tr>
               )}
             </tbody>
+
+            {/* SEPARATE COMBINED TOTAL FOOTER */}
+            {filteredData.length > 0 && (
+              <tfoot>
+                <tr style={{ backgroundColor: '#f1f5f9', borderTop: '2px solid #94a3b8', fontWeight: 800 }}>
+                  <td colSpan={activeLevel === 'hissas' ? 6 : 5} style={{ padding: '12px 10px', textAlign: 'right', color: '#1e293b', fontSize: '12px' }}>
+                    Combined Total ({filteredData.length} {activeLevel === 'hissas' ? 'Hissas' : 'Parcels'}):
+                  </td>
+                  <td style={{ textAlign: 'right', color: '#c2410c', padding: '12px 8px', fontSize: '12px' }}>
+                    {summaryMetrics.totalAffectedArea.toLocaleString('en-IN')} m²
+                  </td>
+                  <td colSpan={2}></td>
+                  <td style={{ textAlign: 'right', color: '#0f766e', padding: '12px 8px', fontSize: '12px' }}>
+                    ₹ {summaryMetrics.totalLandValue.toLocaleString('en-IN')}
+                  </td>
+                  <td colSpan={4}></td>
+                  <td style={{ textAlign: 'right', color: '#4338ca', padding: '12px 8px', fontSize: '12px' }}>
+                    ₹ {summaryMetrics.totalSolatium.toLocaleString('en-IN')}
+                  </td>
+                  <td style={{ textAlign: 'right', color: '#15803d', backgroundColor: '#dcfce7', padding: '12px 8px', fontSize: '13px' }}>
+                    ₹ {summaryMetrics.totalEstimatedCompensation.toLocaleString('en-IN')}
+                  </td>
+                  <td></td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
 
         {/* Note on editable fields */}
-        <div style={{ fontSize: '11px', color: '#64748b', marginTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>* Fields marked with an asterisk (Market Rate, Mult. Factor, Asset Value) are directly editable by the Land Acquisition Officer.</div>
-          <div style={{ fontStyle: 'italic' }}>Calculated strictly in accordance with RFCTLARR 2013 / Karnataka Land Acquisition Rules</div>
+        <div style={{ fontSize: '11px', color: '#64748b', marginTop: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+          <div>
+            * <strong>Editable Parameters:</strong> Market Rate, Multiplication Factor, Solatium %, Asset Value, and Additional Amount are directly editable by the Competent Authority.
+          </div>
+          <div style={{ fontStyle: 'italic', color: '#059669', fontWeight: 600 }}>
+            RFCTLARR Act 2013 Statutory Compliance: Multiplier (1.5x) &bull; Solatium (100%) &bull; Actual Severed m² Area
+          </div>
         </div>
 
         {/* Pagination Controls */}
@@ -944,4 +1278,3 @@ export default function CompensationEstimation({ onNavigateToMap }) {
     </div>
   );
 }
-

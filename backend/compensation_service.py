@@ -84,8 +84,9 @@ def calculate_single_parcel_compensation(parcel_data, default_rate=None, default
     p = dict(parcel_data)
     
     # 1. Affected area validation
+    # Strictly extract actual affected area. Do NOT fall back to total parcel area or area_sqm!
     aff_area = validate_float(
-        p.get("affected_area") or p.get("affected_land_area") or p.get("area_sqm"),
+        p.get("affected_area") if p.get("affected_area") is not None else p.get("affected_land_area"),
         min_val=0.0,
         default=0.0,
         field_name="affected_area"
@@ -100,6 +101,9 @@ def calculate_single_parcel_compensation(parcel_data, default_rate=None, default
     )
     if tot_area <= 0:
         tot_area = aff_area
+    elif aff_area > tot_area:
+        # Clamped so affected area never exceeds total area
+        aff_area = tot_area
         
     aff_pct = validate_float(
         p.get("affected_percentage"),
@@ -127,6 +131,13 @@ def calculate_single_parcel_compensation(parcel_data, default_rate=None, default
         field_name="multiplication_factor"
     )
     
+    solatium_pct = validate_float(
+        p.get("solatium_percentage") if p.get("solatium_percentage") is not None else p.get("solatium_pct"),
+        min_val=0.0,
+        default=100.0,
+        field_name="solatium_percentage"
+    )
+    
     asset_val = validate_float(
         p.get("asset_value"),
         min_val=0.0,
@@ -142,17 +153,24 @@ def calculate_single_parcel_compensation(parcel_data, default_rate=None, default
     )
 
     # 3. RFCTLARR Step-by-Step Calculation
-    # Step 1: Land Market Value
-    land_value = round(aff_area * market_rate, 2)
-    
-    # Step 2: Base Compensation
-    base_compensation = round((land_value * mult_factor) + asset_val, 2)
-    
-    # Step 3: Solatium (100% of Base Compensation)
-    solatium = round(base_compensation * 1.0, 2)
-    
-    # Step 4: Estimated Compensation
-    estimated_compensation = round(base_compensation + solatium + additional_amt, 2)
+    # Unaffected parcels (aff_area == 0) receive zero compensation
+    if aff_area <= 0.0:
+        land_value = 0.0
+        base_compensation = 0.0
+        solatium = 0.0
+        estimated_compensation = 0.0
+    else:
+        # Step 1: Land Market Value = Actual Affected Area (m²) × Market Rate (₹/m²)
+        land_value = round(aff_area * market_rate, 2)
+        
+        # Step 2: Base Compensation = (Land Value × Multiplication Factor) + Asset Value
+        base_compensation = round((land_value * mult_factor) + asset_val, 2)
+        
+        # Step 3: Solatium = Base Compensation × Solatium Percentage
+        solatium = round(base_compensation * (solatium_pct / 100.0), 2)
+        
+        # Step 4: Estimated Compensation = Base Compensation + Solatium + Additional Amount
+        estimated_compensation = round(base_compensation + solatium + additional_amt, 2)
 
     # Identifiers
     p_id = str(p.get("id") or p.get("parcel_id") or p.get("fid") or "N/A")
@@ -227,8 +245,24 @@ def calculate_batch_compensation(parcels_list, default_rate=None, default_mult=1
     highest_parcel_id = "N/A"
     lowest_comp = float('inf')
 
+    seen_keys = set()
     for p_raw in parcels_list:
+        p_id = str(p_raw.get("id") or p_raw.get("parcel_id") or p_raw.get("fid") or "")
+        s_no = str(p_raw.get("survey_number") or p_raw.get("survey_no") or "")
+        h_no = str(p_raw.get("hissa_number") or p_raw.get("hissa_no") or "").strip()
+        
+        # Deduplication key to prevent applying compensation twice to the same parcel/hissa
+        key = f"{p_id}_{s_no}_{h_no}" if h_no else f"{p_id}_{s_no}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+
         calc_p = calculate_single_parcel_compensation(p_raw, default_rate=default_rate, default_mult=default_mult)
+        
+        # Do not calculate or aggregate compensation for unaffected parcels (zero affected area)
+        if calc_p["affected_area"] <= 0:
+            continue
+
         calculated_parcels.append(calc_p)
         
         aff_a = calc_p["affected_area"]

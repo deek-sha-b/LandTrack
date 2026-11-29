@@ -308,57 +308,6 @@ export default function GisMap() {
     const priorityBg = priority === 'High' || (isHissa && isFull) ? '#FEF2F2' : (priority === 'Medium' || (isHissa && isAffected) ? '#FFFBEB' : '#EFF6FF');
     const priorityBorder = priority === 'High' || (isHissa && isFull) ? '#FECACA' : (priority === 'Medium' || (isHissa && isAffected) ? '#FDE68A' : '#BFDBFE');
 
-    // Calculate preliminary RFCTLARR compensation for affected parcels/hissas
-    let compBoxHtml = '';
-    if (isAffected && affectedAreaNum !== null && affectedAreaNum > 0) {
-      const mRate = props.market_rate != null ? Number(props.market_rate) : getVillageMarketRate(village);
-      const mult = props.multiplication_factor != null ? Number(props.multiplication_factor) : 1.5;
-      const assetVal = props.asset_value != null ? Number(props.asset_value) : 0;
-      const addlAmt = props.additional_amount != null ? Number(props.additional_amount) : 0;
-
-      const landVal = Math.round(affectedAreaNum * mRate);
-      const baseComp = Math.round((landVal * mult) + assetVal);
-      const solatium = Math.round(baseComp * 1.0);
-      const estComp = Math.round(baseComp + solatium + addlAmt);
-
-      compBoxHtml = `
-        <div style="margin-top: 8px; padding: 8px 10px; background: #f0fdf4; border: 1px solid #86efac; border-radius: 6px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #bbf7d0; padding-bottom: 4px; margin-bottom: 5px;">
-            <div style="display: flex; align-items: center; gap: 4px;">
-              <span style="font-size: 11px;">💰</span>
-              <span style="font-weight: 800; font-size: 10px; color: #166534; text-transform: uppercase; letter-spacing: 0.3px;">Est. Compensation (RFCTLARR)</span>
-            </div>
-            <span style="font-weight: 800; font-size: 12.5px; color: #15803d;">₹ ${estComp.toLocaleString('en-IN')}</span>
-          </div>
-          <table style="width: 100%; font-size: 10.5px; border-collapse: collapse;">
-            <tbody>
-              <tr>
-                <td style="color: #166534; padding: 1px 0;">Market Guidance Rate:</td>
-                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${mRate.toLocaleString('en-IN')}/m²</td>
-              </tr>
-              <tr>
-                <td style="color: #166534; padding: 1px 0;">Land Value (${affectedAreaSqm} m²):</td>
-                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${landVal.toLocaleString('en-IN')}</td>
-              </tr>
-              <tr>
-                <td style="color: #166534; padding: 1px 0;">Multiplication Factor:</td>
-                <td style="text-align: right; font-weight: 600; color: #0f172a;">${mult}x</td>
-              </tr>
-              <tr>
-                <td style="color: #166534; padding: 1px 0;">Solatium (100%):</td>
-                <td style="text-align: right; font-weight: 600; color: #0f172a;">₹ ${solatium.toLocaleString('en-IN')}</td>
-              </tr>
-              <tr style="border-top: 1px dashed #86efac;">
-                <td style="color: #15803d; font-weight: 700; padding-top: 2px;">Total Estimate:</td>
-                <td style="text-align: right; font-weight: 800; color: #15803d; padding-top: 2px; font-size: 11.5px;">₹ ${estComp.toLocaleString('en-IN')}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div style="font-size: 9px; color: #166534; text-align: right; margin-top: 4px; font-style: italic;">*Preliminary estimate subject to statutory inquiry</div>
-        </div>
-      `;
-    }
-
     if (isHissa) {
       const hissaNo = props.hissa_no;
       const parentId = props.parent_parcel_id || (props.parent_fid != null ? `PARCEL-${props.parent_fid + 1}` : 'Not Available');
@@ -429,7 +378,6 @@ export default function GisMap() {
                 
               </tbody>
             </table>
-            ${compBoxHtml}
           </div>
           <div class="parcel-popup-footer">
             <span>Puttur Hissa Subdivisions</span>
@@ -513,7 +461,6 @@ export default function GisMap() {
               </tr>
             </tbody>
           </table>
-          ${compBoxHtml}
         </div>
         <div class="parcel-popup-footer">
           <span>Puttur Taluk Land Records</span>
